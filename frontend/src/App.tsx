@@ -330,6 +330,144 @@ function formatZoneBound(n: number): string {
   return n.toFixed(2);
 }
 
+const WEEKDAY_CN = ['日', '一', '二', '三', '四', '五', '六'] as const;
+
+/** 图表悬浮框：`YYYY-MM-DD` → `YYYY-MM-DD 星期四`（按本地日历解析，避免 UTC 偏一天） */
+function formatDateWithWeekday(dateStr: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr);
+  if (!m) return dateStr;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const dt = new Date(y, mo - 1, d);
+  if (Number.isNaN(dt.getTime())) return dateStr;
+  return `${m[0]} 星期${WEEKDAY_CN[dt.getDay()]}`;
+}
+
+const fmtIndicatorNum = (v: number | null | undefined, digits = 2) =>
+  v == null || Number.isNaN(Number(v)) ? 'N/A' : Number(v).toFixed(digits);
+
+/** 通达信式副图抬头：MACD(12,26,9) DIF: … DEA: … MACD: … */
+function buildMacdSubpaneTitle(bar: Bar | undefined) {
+  const macd = bar?.macd;
+  const macdColor =
+    macd == null || Number.isNaN(Number(macd))
+      ? '#94a3b8'
+      : Number(macd) >= 0
+        ? CHART_UP_RED
+        : CHART_DOWN_GREEN;
+  return {
+    text: `{name|MACD(12,26,9)}  {dif|DIF: ${fmtIndicatorNum(bar?.dif)}}  {dea|DEA: ${fmtIndicatorNum(bar?.dea)}}  {macd|MACD: ${fmtIndicatorNum(macd)}}`,
+    textStyle: {
+      fontSize: 10,
+      rich: {
+        name: { color: '#94a3b8' },
+        dif: { color: '#e2e8f0', fontFamily: 'monospace', fontWeight: 600 },
+        dea: { color: '#facc15', fontFamily: 'monospace', fontWeight: 600 },
+        macd: { color: macdColor, fontFamily: 'monospace', fontWeight: 600 },
+      },
+    },
+  };
+}
+
+/** 通达信式副图抬头：KDJ(9,3,3) K: … D: … J: … */
+function buildKdjSubpaneTitle(bar: Bar | undefined) {
+  return {
+    text: `{name|KDJ(9,3,3)}  {k|K: ${fmtIndicatorNum(bar?.k)}}  {d|D: ${fmtIndicatorNum(bar?.d)}}  {j|J: ${fmtIndicatorNum(bar?.j)}}`,
+    textStyle: {
+      fontSize: 10,
+      rich: {
+        name: { color: '#94a3b8' },
+        k: { color: '#e2e8f0', fontFamily: 'monospace', fontWeight: 600 },
+        d: { color: '#facc15', fontFamily: 'monospace', fontWeight: 600 },
+        j: { color: '#d946ef', fontFamily: 'monospace', fontWeight: 600 },
+      },
+    },
+  };
+}
+
+function subpaneTitlesOption(bar: Bar | undefined) {
+  return [
+    {
+      id: 'subpane-macd',
+      left: 56,
+      top: '32.55%',
+      padding: 0,
+      ...buildMacdSubpaneTitle(bar),
+    },
+    {
+      id: 'subpane-kdj',
+      left: 56,
+      top: '50.55%',
+      padding: 0,
+      ...buildKdjSubpaneTitle(bar),
+    },
+  ];
+}
+
+/** 从 updateAxisPointer 事件解析当前 K 线 dataIndex */
+function axisPointerDataIndex(event: any, bars: Bar[]): number | null {
+  const infos = event?.axesInfo;
+  if (!Array.isArray(infos)) return null;
+  for (const info of infos) {
+    const di = info?.seriesDataIndices?.[0]?.dataIndex;
+    if (typeof di === 'number' && di >= 0 && di < bars.length) return di;
+    if (typeof info?.value === 'string') {
+      const found = bars.findIndex((b) => b.date === info.value);
+      if (found >= 0) return found;
+    }
+  }
+  return null;
+}
+
+/** 十字光标移动时刷新 MACD/KDJ 副图左上角数值（通达信式） */
+function syncSubpaneTitles(
+  chart: { setOption: (opt: object, opts?: object) => void } | null | undefined,
+  bars: Bar[],
+  idx: number,
+  idxRef: MutableRefObject<number | null>,
+) {
+  if (!chart || !bars.length) return;
+  const safeIdx = Math.max(0, Math.min(idx, bars.length - 1));
+  if (idxRef.current === safeIdx) return;
+  idxRef.current = safeIdx;
+  const bar = bars[safeIdx];
+  chart.setOption(
+    {
+      title: [
+        { id: 'subpane-macd', ...buildMacdSubpaneTitle(bar) },
+        { id: 'subpane-kdj', ...buildKdjSubpaneTitle(bar) },
+      ],
+    },
+    { lazyUpdate: true },
+  );
+}
+
+function makeSubpanePointerEvents(
+  chartRef: MutableRefObject<{ getEchartsInstance: () => { setOption: (opt: object, opts?: object) => void } } | null>,
+  barsRef: MutableRefObject<Bar[]>,
+  idxRef: MutableRefObject<number | null>,
+) {
+  return {
+    updateAxisPointer: (event: any) => {
+      const bars = barsRef.current;
+      const idx = axisPointerDataIndex(event, bars);
+      if (idx == null) return;
+      syncSubpaneTitles(chartRef.current?.getEchartsInstance?.(), bars, idx, idxRef);
+    },
+    globalout: () => {
+      const bars = barsRef.current;
+      if (!bars.length) return;
+      syncSubpaneTitles(
+        chartRef.current?.getEchartsInstance?.(),
+        bars,
+        bars.length - 1,
+        idxRef,
+      );
+    },
+  };
+}
+
 const ZONE_CHAR_LABEL: Record<string, string> = {
   L: '中轨下方',
   M: '贴中轨',
@@ -1081,6 +1219,20 @@ export default function App() {
   const stockViewAxisTooltipCacheRef = useRef<{ key: string; index: number; html: string } | null>(null);
   const bollAxisTooltipPosRef = useRef<{ key: string; index: number; pos: [number, number] } | null>(null);
   const stockViewAxisTooltipPosRef = useRef<{ key: string; index: number; pos: [number, number] } | null>(null);
+  const bollChartRef = useRef<InstanceType<typeof ReactECharts> | null>(null);
+  const stockViewChartRef = useRef<InstanceType<typeof ReactECharts> | null>(null);
+  const bollBarsRef = useRef<Bar[]>([]);
+  const stockViewBarsRef = useRef<Bar[]>([]);
+  const bollSubpaneIdxRef = useRef<number | null>(null);
+  const stockViewSubpaneIdxRef = useRef<number | null>(null);
+  const bollSubpanePointerEvents = useRef(
+    makeSubpanePointerEvents(bollChartRef, bollBarsRef, bollSubpaneIdxRef),
+  ).current;
+  const stockViewSubpanePointerEvents = useRef(
+    makeSubpanePointerEvents(stockViewChartRef, stockViewBarsRef, stockViewSubpaneIdxRef),
+  ).current;
+  bollBarsRef.current = bollBars;
+  stockViewBarsRef.current = stockViewBars;
   const [bollShowManage, setBollShowManage] = useState(false);
   const [bollManageOnlyEnabled, setBollManageOnlyEnabled] = useState(
     () => localStorage.getItem('boll_manage_only_enabled') === '1',
@@ -3754,6 +3906,8 @@ export default function App() {
     candleName?: string;
     /** 编排分区尺子；传入则悬浮框在 %B 旁显示 L/M/H/U */
     zoneBounds?: ZoneBounds;
+    /** 十字光标落在某根 K 时回调，用于刷新副图左上角 MACD/KDJ */
+    onHoverBarIndex?: (idx: number) => void;
   }) => {
     const {
       bars,
@@ -3766,6 +3920,7 @@ export default function App() {
       edgeHits = [],
       candleName = '日K',
       zoneBounds,
+      onHoverBarIndex,
     } = args;
     if (!bars.length) return {};
 
@@ -3783,8 +3938,6 @@ export default function App() {
 
     const fmtPx = (v: number | null | undefined, digits = 2) =>
       v == null || Number.isNaN(Number(v)) ? 'N/A' : `￥${Number(v).toFixed(digits)}`;
-    const fmtNum = (v: number | null | undefined, digits = 2) =>
-      v == null || Number.isNaN(Number(v)) ? 'N/A' : Number(v).toFixed(digits);
 
     const edgeMarkPoints = (edgeHits || [])
       .filter(h => h?.date)
@@ -3814,10 +3967,13 @@ export default function App() {
     };
     const ySplit = { lineStyle: { color: 'rgba(255, 255, 255, 0.04)', type: 'dashed' as const } };
 
+    const lastBar = bars[bars.length - 1];
+
     return {
       backgroundColor: 'transparent',
       // 周期切换时禁止新旧序列 morph，避免布林线拉丝错乱
       animation: false,
+      title: subpaneTitlesOption(lastBar),
       axisPointer: {
         link: [{ xAxisIndex: [0, 1, 2] }],
       },
@@ -3840,6 +3996,7 @@ export default function App() {
           const cached = tooltipCacheRef.current;
           if (!kParam) return cached?.html ?? '';
           const idx = kParam.dataIndex as number;
+          onHoverBarIndex?.(idx);
           if (cached && cached.key === tooltipCacheKey && cached.index === idx) {
             return cached.html;
           }
@@ -3856,40 +4013,30 @@ export default function App() {
             chgPct == null
               ? 'N/A'
               : `${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%`;
-          let html = `<div style="padding:4px 8px;line-height:1.6;">`;
-          html += `<b style="color:#94a3b8;">${b.date}</b><br/>`;
-          html += `开 ${fmtPx(b.open)}　收 <b style="color:${b.close >= b.open ? CHART_UP_RED : CHART_DOWN_GREEN};">${fmtPx(b.close)}</b><br/>`;
-          html += `低 ${fmtPx(b.low)}　高 ${fmtPx(b.high)}<br/>`;
-          html += `涨跌幅: <b style="color:${chgColor};font-family:monospace;">${chgText}</b><br/>`;
-          html += `<div style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.1);">`;
-          html += `BOLL-M: <b style="color:#e2e8f0;font-family:monospace;">${fmtPx(b.boll_mid, 3)}</b><br/>`;
-          html += `UB: <b style="color:#f59e0b;font-family:monospace;">${fmtPx(b.boll_upper, 3)}</b><br/>`;
-          html += `LB: <b style="color:#d946ef;font-family:monospace;">${fmtPx(b.boll_lower, 3)}</b><br/>`;
+          let html = `<div style="padding:2px 6px;line-height:1.45;max-width:148px;font-size:11px;">`;
+          html += `<b style="color:#94a3b8;">${formatDateWithWeekday(b.date)}</b><br/>`;
+          html += `开 ${fmtPx(b.open)}<br/>`;
+          html += `收 <b style="color:${b.close >= b.open ? CHART_UP_RED : CHART_DOWN_GREEN};">${fmtPx(b.close)}</b><br/>`;
+          html += `低 ${fmtPx(b.low)}<br/>`;
+          html += `高 ${fmtPx(b.high)}<br/>`;
+          html += `涨跌 <b style="color:${chgColor};font-family:monospace;">${chgText}</b><br/>`;
+          html += `<div style="margin-top:4px;padding-top:4px;border-top:1px solid rgba(255,255,255,0.1);">`;
+          html += `M <b style="color:#e2e8f0;font-family:monospace;">${fmtPx(b.boll_mid, 3)}</b><br/>`;
+          html += `UB <b style="color:#f59e0b;font-family:monospace;">${fmtPx(b.boll_upper, 3)}</b><br/>`;
+          html += `LB <b style="color:#d946ef;font-family:monospace;">${fmtPx(b.boll_lower, 3)}</b><br/>`;
           const pctB =
             b.pct_b == null || Number.isNaN(Number(b.pct_b))
               ? 'N/A'
               : Number(b.pct_b).toFixed(3);
-          html += `%B: <b style="color:#38bdf8;font-family:monospace;">${pctB}</b>`;
+          html += `%B <b style="color:#38bdf8;font-family:monospace;">${pctB}</b>`;
           if (zoneBounds) {
             const z = zoneFromPctB(b.pct_b, zoneBounds);
-            html += `　分区 <b style="color:#a78bfa;font-family:monospace;">${z}</b>`;
+            html += `<br/>分区 <b style="color:#a78bfa;font-family:monospace;">${z}</b>`;
             const zLabel = BOLL_ZONE_LABEL[z];
             if (zLabel) {
-              html += `<span style="color:#64748b;">（${zLabel}）</span>`;
+              html += `<br/><span style="color:#64748b;font-size:10px;">${zLabel}</span>`;
             }
           }
-          html += `</div>`;
-          html += `<div style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.1);">`;
-          html += `<div style="color:#64748b;font-size:10px;margin-bottom:2px;">MACD(12,26,9)</div>`;
-          html += `DIF: <b style="color:#e2e8f0;font-family:monospace;">${fmtNum(b.dif)}</b><br/>`;
-          html += `DEA: <b style="color:#facc15;font-family:monospace;">${fmtNum(b.dea)}</b><br/>`;
-          html += `MACD: <b style="color:${(b.macd ?? 0) >= 0 ? CHART_UP_RED : CHART_DOWN_GREEN};font-family:monospace;">${fmtNum(b.macd)}</b>`;
-          html += `</div>`;
-          html += `<div style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.1);">`;
-          html += `<div style="color:#64748b;font-size:10px;margin-bottom:2px;">KDJ(9,3,3)</div>`;
-          html += `K: <b style="color:#e2e8f0;font-family:monospace;">${fmtNum(b.k)}</b><br/>`;
-          html += `D: <b style="color:#facc15;font-family:monospace;">${fmtNum(b.d)}</b><br/>`;
-          html += `J: <b style="color:#d946ef;font-family:monospace;">${fmtNum(b.j)}</b>`;
           html += `</div></div>`;
           tooltipCacheRef.current = { key: tooltipCacheKey, index: idx, html };
           return html;
@@ -3904,45 +4051,29 @@ export default function App() {
           if (posCache && posCache.key === tooltipCacheKey && posCache.index === idx && idx != null) {
             return posCache.pos;
           }
-          const x = Math.min(point[0], size.viewSize[0] - size.contentSize[0] - 8);
-          const y = Math.max(8, point[1] - size.contentSize[1] - 12);
-          const pos: [number, number] = [Math.max(8, x), y];
+          // 固定落在主图 K 线 grid 下方（约 26.5%），避免挡住蜡烛；水平随光标并夹紧
+          const mainGridBottom = size.viewSize[1] * 0.265;
+          const maxX = Math.max(8, size.viewSize[0] - size.contentSize[0] - 8);
+          const maxY = Math.max(8, size.viewSize[1] - size.contentSize[1] - 8);
+          const x = Math.min(Math.max(8, point[0] + 16), maxX);
+          const y = Math.min(Math.max(mainGridBottom + 4, 8), maxY);
+          const pos: [number, number] = [x, y];
           if (idx != null) {
             tooltipPosRef.current = { key: tooltipCacheKey, index: idx, pos };
           }
           return pos;
         },
       },
-      legend: [
-        {
-          data: [candleName, 'BOLL-M', 'UB', 'LB'],
-          top: '1%',
-          left: 'center',
-          itemGap: 14,
-          itemWidth: 14,
-          itemHeight: 8,
-          icon: 'roundRect',
-          textStyle: { color: '#94a3b8', fontSize: 10, padding: [0, 0, 0, 4] },
-        },
-        {
-          data: ['DIF', 'DEA', 'MACD'],
-          top: '29.42%',
-          left: 56,
-          itemGap: 10,
-          itemWidth: 12,
-          itemHeight: 6,
-          textStyle: { color: '#94a3b8', fontSize: 10 },
-        },
-        {
-          data: ['K', 'D', 'J'],
-          top: '47.42%',
-          left: 56,
-          itemGap: 10,
-          itemWidth: 12,
-          itemHeight: 6,
-          textStyle: { color: '#94a3b8', fontSize: 10 },
-        },
-      ],
+      legend: {
+        data: [candleName, 'BOLL-M', 'UB', 'LB'],
+        top: '1%',
+        left: 'center',
+        itemGap: 14,
+        itemWidth: 14,
+        itemHeight: 8,
+        icon: 'roundRect',
+        textStyle: { color: '#94a3b8', fontSize: 10, padding: [0, 0, 0, 4] },
+      },
       grid: [
         // 主图再收 10%；多出高度给 KDJ，MACD 保持原高度并上移
         { left: 48, right: 16, top: '5%', height: '21.42%', containLabel: false },
@@ -4167,6 +4298,8 @@ export default function App() {
       }
     }
     const zbKey = `${zoneBounds.m}:${zoneBounds.h}:${zoneBounds.u}`;
+    // option 会 notMerge 重建副图抬头，清掉 index 缓存以便光标再移时刷新
+    bollSubpaneIdxRef.current = null;
     return buildKlineBollSubpaneOption({
       bars: bollBars,
       tooltipCacheKey: selectedBollMatch
@@ -4181,6 +4314,17 @@ export default function App() {
       edgeHits: chartPeriod === 'daily' ? (selectedBollMatch?.edge_hits || []) : [],
       candleName: `${CHART_PERIOD_LABEL[chartPeriod]}K`,
       zoneBounds,
+      onHoverBarIndex: (idx) => {
+        // 避免在 tooltip formatter 主流程里同步 setOption
+        queueMicrotask(() => {
+          syncSubpaneTitles(
+            bollChartRef.current?.getEchartsInstance?.(),
+            bollBarsRef.current,
+            idx,
+            bollSubpaneIdxRef,
+          );
+        });
+      },
     });
   };
 
@@ -4196,6 +4340,8 @@ export default function App() {
     stockViewAxisTooltipCacheRef.current = null;
     bollAxisTooltipPosRef.current = null;
     stockViewAxisTooltipPosRef.current = null;
+    bollSubpaneIdxRef.current = null;
+    stockViewSubpaneIdxRef.current = null;
 
     if (activeTab === 'stock_view' && selectedStockView) {
       setStockViewLoading(true);
@@ -4325,12 +4471,23 @@ export default function App() {
   // 5.0c 个股走势页：单股 K 线 + 布林 + MACD/KDJ
   const getStockViewChartOption = () => {
     if (!stockViewBars.length || !selectedStockView) return {};
+    stockViewSubpaneIdxRef.current = null;
     return buildKlineBollSubpaneOption({
       bars: stockViewBars,
       tooltipCacheKey: `${selectedStockView.code}:${chartPeriod}`,
       tooltipCacheRef: stockViewAxisTooltipCacheRef,
       tooltipPosRef: stockViewAxisTooltipPosRef,
       candleName: `${CHART_PERIOD_LABEL[chartPeriod]}K`,
+      onHoverBarIndex: (idx) => {
+        queueMicrotask(() => {
+          syncSubpaneTitles(
+            stockViewChartRef.current?.getEchartsInstance?.(),
+            stockViewBarsRef.current,
+            idx,
+            stockViewSubpaneIdxRef,
+          );
+        });
+      },
     });
   };
 
@@ -5629,11 +5786,13 @@ export default function App() {
                     ) : (
                       <div className="boll-pattern-chart-host">
                         <ReactECharts
+                          ref={bollChartRef}
                           key={`boll-chart-${chartPeriod}`}
                           option={getBollPatternChartOption()}
                           style={{ height: '100%', width: '100%' }}
                           notMerge
                           opts={{ renderer: 'canvas' }}
+                          onEvents={bollSubpanePointerEvents}
                         />
                       </div>
                     )}
@@ -6674,11 +6833,13 @@ export default function App() {
                   ) : (
                     <>
                       <ReactECharts
+                        ref={stockViewChartRef}
                         key={`stock-view-${chartPeriod}`}
                         option={getStockViewChartOption()}
                         style={{ height: '640px', width: '100%' }}
                         notMerge
                         opts={{ renderer: 'canvas' }}
+                        onEvents={stockViewSubpanePointerEvents}
                       />
                       <div style={{ marginTop: '0.75rem' }}>
                         <button
