@@ -72,7 +72,7 @@ def acquire(dict_cursor: bool = False):
     """
     从池中取出一条连接。
     - dict_cursor=True 时设置 conn.cursor_factory=RealDictCursor，使 conn.cursor() 返回字典游标
-      （向后兼容 main/sentry/backtest/template_manager 的 dict 访问）。
+      （兼容 main 及各业务模块的 dict 访问）。
     - dict_cursor=False 时返回普通 tuple 游标（向后兼容 sync / sync_daemon 的索引访问）。
     - 每条连接固定会话时区为 Asia/Shanghai，保证 NOW()/读出 timestamptz 均为北京时间。
     调用方必须在 finally 中调用 release(conn) 归还，或直接使用 db_cursor 上下文管理器。

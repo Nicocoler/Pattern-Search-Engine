@@ -1,12 +1,8 @@
 # PSE (Pattern Search Engine)
 
-基于 K 线相对布林带位置演变的形态搜索与研究辅助系统。DTW 相似搜索与布林 zone 编排扫描是两条并行能力。
+基于 K 线相对布林带位置演变的布林 zone 编排扫描与看盘研究辅助系统。
 
 ## Language
-
-**Template（模板）**:
-DTW 相似搜索使用的 `feature_templates` 配置（权重、required_events、回测均挂在此上）。
-_Avoid_: 用「模板」指正则 zone 编排
 
 **Pattern / 编排**:
 基于某一 **Bar Period** 上逐根 Zone 序列、用正则描述的走势编排。每条编排绑定且仅绑定一个周期（日 / 周 / 月）；不同周期是不同编排，不可混扫。`period` 在创建时选定，**之后不可修改**（改周期应复制新建）。存量编排迁移为 `daily`。权威源为库表 `boll_patterns`；`boll_patterns.yaml` 仅作出厂种子（补缺不覆盖）。
@@ -27,11 +23,10 @@ _Avoid_: 把 Zone 说死成「仅单日」；在周/月序列上复用未说明�
 收盘价在布林上轨与下轨之间的相对位置：`(close - lower) / (upper - lower)`。轨与收盘均取自当前 Bar Period 的 K 序列。
 
 **Market Pipeline / 行情准备门面**:
-统一的「加载 + compare 同款 250 日历日暖机 + 分层计算」入口。
-点截止日用 `prepare_stock_frame`；区间预载（回测）用 `prepare_stock_history`（start 前再暖机 250）。
-看盘/多周期聚合另见 `prepare_chart_bars` / `aggregate_ohlcv`。
-`level` 为 `indicators` / `features` / `pattern`（后者含 pct_b、不含 zone）。
-取数底层为 `load_daily_bars` / `load_stock_bars`，sentry/backtest 不再各自拼 SQL 算指标。
+统一的「加载 + 250 日历日暖机 + 指标/多周期聚合计算」入口。
+点截止日用 `prepare_stock_frame`；看盘/多周期聚合见 `prepare_chart_bars` / `aggregate_ohlcv`；编排扫描用 `prepare_scan_bars`。
+`level` 为 `indicators` / `pattern`（后者含 pct_b、不含 zone）。
+取数底层为 `load_daily_bars` / `load_stock_bars`。
 _Avoid_: 各模块自行选择短于 250 的计算回看来算布林
 
 **Beijing Time**:
@@ -40,7 +35,7 @@ _Avoid_: 无时区的 `datetime.now().isoformat()` 写入状态表；依赖客�
 
 **Pattern Match（编排命中）**:
 某只股票在某一编排之 Bar Period 上、某起止 Bar 区间对该 Pattern 的一次匹配结果；自然键需区分周期（与编排绑定的 period 一致）。
-_Avoid_: scan_results（那是 DTW 模板扫描落库）；跨周期复用同一条命中
+_Avoid_: 跨周期复用同一条命中
 
 **Pattern Scan（编排扫描任务）**:
 一次全市场（或池内）编排匹配作业；**每次只跑一个 Bar Period**，窗口根数属于该周期；只匹配 `period` 等于该任务周期的启用编排。同步成功后的自动扫描仅跑**日线**；周/月由用户手动按周期触发。试跑使用**当前编辑编排的 period**，不落库。
@@ -56,10 +51,6 @@ _Avoid_: 把边条件编进 zone 字母表；把边条件当成打分加权；�
 
 **Edge Hit（边命中证据）**:
 一次 Pattern Match 上满足某条边条件的 Arrival 日记录（`from/to/when/date`），存于 `pattern_match_result.edge_hits`。
-
-**Scan Result**:
-DTW 模板全市场扫描写入 `scan_results` 的相似度推荐记录。
-_Avoid_: 与 Pattern Match 混称
 
 **Chart Subpane（图表副图）**:
 主图之下仅供看盘的 MACD、KDJ 等序列展示；公式权威在后端纯函数并对齐通达信，但不进入 Market Pipeline 的 `indicators` 层，也不写入 `technical_indicators`。

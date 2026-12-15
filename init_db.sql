@@ -60,70 +60,6 @@ create table dirty_factors
 alter table dirty_factors
     owner to postgres;
 
-create table feature_templates
-(
-    id         serial
-        primary key,
-    name       varchar(128) not null
-        unique,
-    type       varchar(32)  not null,
-    config     jsonb        not null,
-    weights    jsonb        not null,
-    created_at timestamp with time zone default now(),
-    updated_at timestamp with time zone default now()
-);
-
-alter table feature_templates
-    owner to postgres;
-
-create table scan_results
-(
-    id               bigserial
-        primary key,
-    date             date          not null,
-    template_id      integer       not null,
-    code             varchar(12)   not null,
-    similarity_score numeric(6, 4) not null,
-    sub_scores       jsonb         not null,
-    explanation      text,
-    risk_tips        text,
-    created_at       timestamp with time zone default now()
-);
-
-alter table scan_results
-    owner to postgres;
-
-create index idx_scan_results_date_score
-    on scan_results (date asc, template_id asc, similarity_score desc);
-
-create table backtest_reports
-(
-    id           serial
-        primary key,
-    template_id  integer not null,
-    start_date   date    not null,
-    end_date     date    not null,
-    metrics      jsonb   not null,
-    equity_curve jsonb   not null,
-    created_at   timestamp with time zone default now()
-);
-
-alter table backtest_reports
-    owner to postgres;
-
-create table user_feedback
-(
-    id         serial
-        primary key,
-    result_id  bigint      not null,
-    label      varchar(32) not null,
-    comment    text,
-    created_at timestamp with time zone default now()
-);
-
-alter table user_feedback
-    owner to postgres;
-
 create table technical_indicators
 (
     symbol            varchar(16)                            not null,
@@ -150,23 +86,6 @@ create table technical_indicators
 
 alter table technical_indicators
     owner to postgres;
-
-create table feature_vectors
-(
-    symbol          varchar(16)                                  not null,
-    trade_date      date                                         not null,
-    feature_version varchar(32)                                  not null,
-    features        jsonb                                        not null,
-    quality_flags   jsonb                    default '{}'::jsonb not null,
-    created_at      timestamp with time zone default now()       not null,
-    primary key (symbol, trade_date, feature_version)
-);
-
-alter table feature_vectors
-    owner to postgres;
-
-create index idx_feature_vectors_features
-    on feature_vectors using gin (features);
 
 create table data_sync_status
 (
@@ -206,6 +125,7 @@ create table pattern_match_result
     end_date       date                                         not null,
     matched_states text                                         not null,
     score          numeric(10, 4),
+    score_detail   jsonb                    default '{}'::jsonb not null,
     scan_date      date                                         not null,
     window_days    integer                                      not null,
     created_at     timestamp with time zone default now(),
@@ -271,6 +191,7 @@ create table pattern_match_favorite
     end_date        date                                                        not null,
     matched_states  text                                                        not null,
     score           numeric(10, 4),
+    score_detail    jsonb                    default '{}'::jsonb                not null,
     edge_hits       jsonb                    default '[]'::jsonb                not null,
     scan_date       date,
     window_days     integer,

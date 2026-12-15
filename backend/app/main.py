@@ -1,14 +1,13 @@
 # -*- coding: utf-8 -*-
 """
 Pattern Search Engine (PSE) - FastAPI 核心接口微服务
-职责：提供面向前端/客户端的模板管理、全市场扫描、形态对齐比对、历史无偏回测等完整的 RESTful API 黄金通道。
+职责：提供面向前端/客户端的布林编排扫描、个股走势看盘、行情数据仓库同步、收藏夹与通达信导出等 RESTful API。
 """
 
-from fastapi import FastAPI, HTTPException, Query, Path, BackgroundTasks, Header
+from fastapi import FastAPI, Query, Path, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from datetime import datetime, date, timedelta
-import json
+from datetime import datetime, date
 import logging
 import threading
 import pandas as pd
@@ -16,13 +15,6 @@ import pandas as pd
 from backend.app.core.config import settings
 from backend.app.core import db
 from backend.app.core.timeutil import isoformat_beijing, today_beijing
-from backend.app.template_manager.manager import TemplateManager
-from backend.app.scanner_sentry.sentry import ScannerSentry
-from backend.app.backtest_engine.engine import BacktestEngine
-from backend.app.indicator_engine.engine import calculate_indicators
-from backend.app.feature_engine.engine import calculate_features
-from backend.app.similarity_engine.engine import SimilarityEngine
-from backend.app.event_engine.engine import sanitize_numpy
 
 # -------------------------------------------------------------------------
 # 统一日志文件与控制台滚动输出配置 (完美解决 Windows 平台下的中文乱码)
@@ -67,17 +59,18 @@ root_logger.addHandler(file_handler)
 # 6. 获取 MicroService 命名空间的 Logger
 logger = logging.getLogger("MicroService")
 
-# 应用生命周期：启动时初始化默认模板；关闭时释放数据库连接池（替代已废弃的 on_event）
+# 应用生命周期：启动时检查初始化基础表结构；关闭时释放数据库连接池（替代已废弃的 on_event）
 from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("⚡ PSE API 接口微服务正在启动，启动预先初始化检查...")
     try:
-        tpl_manager = TemplateManager()
-        tpl_manager.init_default_templates()
+        from backend.app.boll_pattern.scanner import BollPatternScanner
+        BollPatternScanner().ensure_tables()
+        logger.info("⚡ 布林编排命中/收藏表结构检查完成")
     except Exception as ex:
-        logger.warning("预设模板初始化跳过（库瞬时不可用）: %s", ex)
+        logger.warning("布林编排表结构补缺跳过（库可能未就绪）: %s", ex)
     try:
         from backend.app.boll_pattern.repository import seed_from_yaml
         seed_info = seed_from_yaml()
@@ -96,14 +89,14 @@ async def lifespan(app: FastAPI):
         logger.info("⚡ 个股收藏表检查完成")
     except Exception as ex:
         logger.warning("个股收藏表补缺跳过（库可能未就绪）: %s", ex)
-    logger.info("⚡ 预设特征模板状态检查通过，准备对外倾泄行情计算服务！")
+    logger.info("⚡ 启动初始化检查通过，准备对外提供行情计算与布林编排服务！")
     yield
     db.closeall()
     logger.info("⚡ PSE API 接口微服务已关闭，数据库连接池已释放。")
 
 app = FastAPI(
     title="Pattern Search Engine (PSE) API Service",
-    description="PSE 智能形态选股与滚动回测平台微服务接口",
+    description="PSE 布林形态编排选股与行情看盘平台微服务接口",
     version=settings.VERSION,
     lifespan=lifespan,
 )
@@ -125,28 +118,6 @@ class APIResponse(BaseModel):
     success: bool = True
     data: dict = {}
     error: str = None
-
-class TemplateCreatePayload(BaseModel):
-    name: str = Field(..., example="经典布林回踩启动")
-    type: str = Field("historical", example="historical")
-    config: dict = Field(..., example={"window_size": 60})
-    weights: dict = Field(..., example={"close_norm": 0.25})
-
-class ScanTaskPayload(BaseModel):
-    template_id: int = Field(..., example=1)
-    run_date: str = Field(..., example="2026-07-19")
-
-class BacktestPayload(BaseModel):
-    template_id: int = Field(..., example=1)
-    start_date: str = Field("2026-03-01", example="2026-03-01")
-    end_date: str = Field("2026-07-19", example="2026-07-19")
-    score_threshold: float = Field(50.0, example=50.0)
-
-class FeedbackPayload(BaseModel):
-    result_id: int = Field(..., example=1)
-    label: str = Field(..., example="good_match") # good_match, bad_match, watchlist, ignore
-    comment: str = Field(None, example="缩量结构踩线中轨很像")
-    learning_rate: float = Field(default=0.05, example=0.05)  # 在线学习步长 eta，前端可调
 
 class SyncMarketDataPayload(BaseModel):
     max_workers: int = Field(default=8, example=8)
@@ -240,6 +211,7 @@ class BollFavoriteCreatePayload(BaseModel):
     name: str | None = None
     matched_states: str = ""
     score: float | None = None
+    score_detail: dict | None = None
     edge_hits: list | None = None
     indicator_hits: list | None = None
     scan_date: str | None = None
@@ -292,332 +264,7 @@ def get_db_connection():
 
 
 # -------------------------------------------------------------------------
-# 1. 模板管理 RESTful 接口
-# -------------------------------------------------------------------------
-@app.get("/api/templates")
-def list_templates():
-    """
-    拉取全量形态模板配置列表
-    """
-    with db.db_cursor(dict_cursor=True) as (conn, cursor):
-        cursor.execute("SELECT id, name, type, config, created_at FROM feature_templates ORDER BY id ASC;")
-        rows = cursor.fetchall()
-    return {"success": True, "data": sanitize_numpy({"templates": rows}), "error": None}
-
-# ⚠️ 注意：schema 端点必须放在 {template_id} 通配符之前，否则 "schema" 会被当成 int 解析失败
-@app.get("/api/templates/schema")
-def get_template_schema():
-    """
-    返回形态模板全部可配置参数的元数据：
-    - event_types: 8 大事件类型及中文名称/描述
-    - hard_filter_fields: 硬过滤字段定义
-    - weight_keys: 7 大特征权重定义
-    - backtest_config_fields: 回测默认配置定义
-    - source_fields: 母体锚定字段定义
-    """
-    schema = {
-        "event_types": [
-            {"key": "TREND_UP", "name": "上升趋势", "description": "均线多头排列，价格持续走高"},
-            {"key": "TOUCH_BOLL_UPPER", "name": "碰触布林上轨", "description": "收盘价触及或突破布林通道上轨"},
-            {"key": "PULLBACK", "name": "良性缩量回踩", "description": "上涨后成交量逐步萎缩的回调"},
-            {"key": "VOLUME_SHRINK", "name": "极度缩量清洗", "description": "成交量缩至20日均量极低水平"},
-            {"key": "TOUCH_BOLL_MIDDLE", "name": "触及布林中轨", "description": "价格回落至布林通道中轨附近"},
-            {"key": "BOLL_MIDDLE_SUPPORT", "name": "中轨企稳撑住", "description": "触及中轨后未有效跌破并企稳"},
-            {"key": "STOP_FALLING_CANDLE", "name": "收盘十字企稳", "description": "出现十字星等止跌K线形态"},
-            {"key": "VOLUME_BREAKOUT", "name": "二次放量突破", "description": "缩量回踩后再次放量向上突破"},
-        ],
-        "hard_filter_fields": {
-            "min_amount_20d": {"type": "number", "default": 10000000, "unit": "元", "description": "20日均成交额最低门槛，低于此值视为僵尸股剔除"},
-            "allow_st": {"type": "boolean", "default": False, "description": "是否允许ST/退市整理股"},
-            "max_suspended_days": {"type": "number", "default": 3, "unit": "天", "description": "允许最大停牌天数"},
-        },
-        "weight_keys": [
-            {"key": "close_norm", "name": "归一化首日价格对齐", "description": "窗口内首日价格等效归一化走势", "min": 0.01, "max": 0.99, "step": 0.01},
-            {"key": "boll_mid_dist", "name": "距离布林中轨偏离度", "description": "收盘价相对布林中轨的偏离程度", "min": 0.01, "max": 0.99, "step": 0.01},
-            {"key": "volume_ratio_20", "name": "20日均量成交缩量比", "description": "当日成交量相对20日均量的倍率", "min": 0.01, "max": 0.99, "step": 0.01},
-            {"key": "close_position", "name": "K线收盘落脚点位置", "description": "收盘价在当日振幅中的相对位置 (0~1)", "min": 0.01, "max": 0.99, "step": 0.01},
-            {"key": "return_5d", "name": "5日局部变动收益排布", "description": "5日收益率变化趋势", "min": 0.01, "max": 0.99, "step": 0.01},
-            {"key": "range_ratio", "name": "滑动价格最高最低振幅", "description": "窗口内最高价与最低价振幅比", "min": 0.01, "max": 0.99, "step": 0.01},
-            {"key": "atr_ratio", "name": "真实波动率ATR振荡比", "description": "ATR与收盘价比值，衡量波动强度", "min": 0.01, "max": 0.99, "step": 0.01},
-        ],
-        "backtest_config_fields": {
-            "holding_periods": {"type": "array[int]", "default": [5, 10, 20], "description": "持股周期（天），以逗号分隔"},
-            "benchmark": {"type": "string", "default": "sz399300", "description": "业绩对比基准指数代码"},
-            "score_threshold": {"type": "number", "default": 80.0, "min": 0, "max": 100, "step": 1, "description": "买入相似度得分门槛"},
-        },
-        "source_fields": {
-            "window_size": {"type": "number", "default": 60, "min": 15, "max": 120, "step": 1, "description": "形态滑动窗口步长（天）"},
-            "source_symbol": {"type": "string", "format": "8 chars with market prefix (e.g. sz000002)", "description": "形态母体股票代码"},
-            "source_start": {"type": "date", "description": "母体数据起始日期（暖机加宽拉取时间）"},
-            "source_end": {"type": "date", "description": "母体形态切片截止日期"},
-        },
-    }
-    return {"success": True, "data": sanitize_numpy(schema), "error": None}
-
-@app.get("/api/templates/{template_id}")
-def get_template_details(template_id: int = Path(..., description="模板 ID")):
-    """
-    获取单个形态模板的详细参数配置 Json
-    """
-    tpl_manager = TemplateManager()
-    tpl = tpl_manager.get_template_by_id(template_id)
-    if not tpl:
-        raise HTTPException(status_code=404, detail=f"模板 {template_id} 不存在")
-    # 解包 JSONB 格式
-    return {"success": True, "data": sanitize_numpy(tpl), "error": None}
-
-@app.post("/api/templates")
-def create_template(payload: TemplateCreatePayload):
-    """
-    注册并创建一个新的形态匹配/抽象模板
-    """
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    query = """
-        INSERT INTO feature_templates (name, type, config, weights)
-        VALUES (%s, %s, %s, %s)
-        RETURNING id;
-    """
-    try:
-        cursor.execute(query, (
-            payload.name,
-            payload.type,
-            json.dumps(payload.config),
-            json.dumps(payload.weights)
-        ))
-        new_id = cursor.fetchone()["id"]
-        conn.commit()
-        return {"success": True, "data": {"template_id": new_id}, "error": None}
-    except Exception as e:
-        conn.rollback()
-        logger.error(f"创建模板失败: {e}")
-        return {"success": False, "data": None, "error": f"操作失败: {type(e).__name__}"}
-    finally:
-        cursor.close()
-        db.release(conn)
-
-
-@app.put("/api/templates/{template_id}")
-def update_template(template_id: int, payload: TemplateCreatePayload):
-    """
-    覆盖/覆写更新当前已有的形态模板参数配置与权重分布
-    """
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    query = """
-        UPDATE feature_templates
-        SET name = %s, type = %s, config = %s, weights = %s
-        WHERE id = %s;
-    """
-    try:
-        cursor.execute(query, (
-            payload.name,
-            payload.type,
-            json.dumps(payload.config),
-            json.dumps(payload.weights),
-            template_id
-        ))
-        conn.commit()
-        return {"success": True, "message": f"成功修改并覆写形态模板 ID: {template_id}", "error": None}
-    except Exception as e:
-        conn.rollback()
-        logger.error(f"覆写形态模板失败: {e}")
-        return {"success": False, "data": None, "error": f"操作失败: {type(e).__name__}"}
-    finally:
-        cursor.close()
-        db.release(conn)
-
-
-@app.delete("/api/templates/{template_id}")
-def delete_template(template_id: int):
-    """
-    一键物理拔线清除并销毁指定形态模板，同时幂等清理与其关联的 scan_results 结果
-    """
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    try:
-        # 1. 先清除关联的扫描落地结果，防御数据库外键报错
-        cursor.execute("DELETE FROM scan_results WHERE template_id = %s;", (template_id,))
-        # 2. 物理清除特征模板本身
-        cursor.execute("DELETE FROM feature_templates WHERE id = %s;", (template_id,))
-        conn.commit()
-        return {"success": True, "message": f"成功物理清除形态模板 ID: {template_id} 及其扫描落地大账", "error": None}
-    except Exception as e:
-        conn.rollback()
-        logger.error(f"删除形态模板失败: {e}")
-        return {"success": False, "data": None, "error": f"操作失败: {type(e).__name__}"}
-    finally:
-        cursor.close()
-        db.release(conn)
-
-
-# -------------------------------------------------------------------------
-# 2. 全市场每日形态扫描接口
-# -------------------------------------------------------------------------
-@app.post("/api/search-runs")
-def run_market_scan(payload: ScanTaskPayload):
-    """
-    一键激活全市场自动扫描哨兵，匹配今日 Top 20 极品标的并落库
-    """
-    sentry = ScannerSentry()
-    try:
-        top_20 = sentry.run_daily_scan(payload.run_date, payload.template_id)
-        if top_20 is None:
-            return {"success": False, "data": None, "error": "扫描失败，无法加载模板母体或数据不足"}
-        return {"success": True, "data": sanitize_numpy({"status": "completed", "results_count": len(top_20), "results": top_20}), "error": None}
-    except Exception as e:
-        logger.error(f"每日扫描运行异常: {e}")
-        return {"success": False, "data": None, "error": f"操作失败: {type(e).__name__}"}
-
-@app.get("/api/search-runs/results")
-def get_scan_results(
-    run_date: str = Query(..., example="2026-07-19"),
-    template_id: int = Query(..., example=1)
-):
-    """
-    查询数据库中某日形态扫描推荐大PK的落地持久化记录
-    """
-    with db.db_cursor(dict_cursor=True) as (conn, cursor):
-        cursor.execute("""
-            SELECT s.id, s.date, s.code, s.similarity_score, s.sub_scores, s.explanation, s.risk_tips, st.name
-            FROM scan_results s
-            JOIN stocks st ON s.code = st.code
-            WHERE s.date = %s AND s.template_id = %s
-            ORDER BY s.similarity_score DESC;
-        """, (run_date, template_id))
-        rows = cursor.fetchall()
-    return {"success": True, "data": sanitize_numpy({"results": rows}), "error": None}
-
-
-# -------------------------------------------------------------------------
-# 3. 历史滚动无偏回测接口
-# -------------------------------------------------------------------------
-@app.post("/api/backtests")
-def run_historical_backtest(payload: BacktestPayload):
-    """
-    触发科学无偏形态回测引擎，分析形态历史赚钱胜率、盈亏比及净值走势
-    """
-    engine = BacktestEngine()
-    try:
-        report = engine.run_backtest(
-            payload.template_id,
-            payload.start_date,
-            payload.end_date,
-            payload.score_threshold
-        )
-        return {"success": True, "data": sanitize_numpy(report), "error": None}
-    except Exception as e:
-        logger.error(f"历史回测运行异常: {e}")
-        return {"success": False, "data": None, "error": f"操作失败: {type(e).__name__}"}
-
-
-# -------------------------------------------------------------------------
-# 3.5 人工标注反馈接口
-# -------------------------------------------------------------------------
-@app.post("/api/feedback")
-def submit_feedback(payload: FeedbackPayload):
-    """
-    提交人工标注反馈，并自动启动正负反馈特征权重微调 (自适应在线学习 L1 维持 1.0)
-    """
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS user_feedback (
-                id SERIAL PRIMARY KEY,
-                result_id BIGINT NOT NULL,
-                label VARCHAR(32) NOT NULL,
-                comment TEXT,
-                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-            );
-        """)
-        
-        # 2. 插入用户反馈记录
-        cursor.execute("""
-            INSERT INTO user_feedback (result_id, label, comment)
-            VALUES (%s, %s, %s);
-        """, (payload.result_id, payload.label, payload.comment))
-
-        # 3. 提取扫描推荐落地结果以匹配权重
-        cursor.execute("""
-            SELECT template_id, sub_scores FROM scan_results WHERE id = %s;
-        """, (payload.result_id,))
-        result_row = cursor.fetchone()
-        if not result_row:
-            conn.commit()
-            return {"success": True, "message": "反馈成功落库，但未查询到结果的 sub_scores，略过模板权重微调", "error": None}
-            
-        template_id = result_row["template_id"]
-        sub_scores = result_row["sub_scores"]
-        
-        # 4. 获取模板原本的 weights
-        cursor.execute("""
-            SELECT weights FROM feature_templates WHERE id = %s;
-        """, (template_id,))
-        tpl_row = cursor.fetchone()
-        if not tpl_row:
-            conn.commit()
-            return {"success": True, "message": "反馈成功落库，但未查到特征模板，略过模板权重微调", "error": None}
-            
-        weights = tpl_row["weights"]
-        
-        # 5. 映射 5 大类得分到 7 个特征维度
-        # 注意：这是一张“大类得分 -> 所属特征”的近似反向映射（同一大类下的多个特征共享该类得分），
-        # 仅用于在线权重微调的梯度方向估计，非精确逐特征归因；已有 max/min 截断与 L1 归一防止权重漂移到极端。
-        score_map = {
-            "close_norm": sub_scores.get("trend_score", 50.0),
-            "return_5d": sub_scores.get("trend_score", 50.0),
-            "boll_mid_dist": sub_scores.get("boll_score", 50.0),
-            "volume_ratio_20": sub_scores.get("volume_score", 50.0),
-            "close_position": sub_scores.get("candle_score", 50.0),
-            "range_ratio": sub_scores.get("volatility_score", 50.0),
-            "atr_ratio": sub_scores.get("volatility_score", 50.0),
-        }
-
-        features = ["close_norm", "boll_mid_dist", "volume_ratio_20", "close_position", "return_5d", "range_ratio", "atr_ratio"]
-        S_f = {f: float(score_map[f]) for f in features}
-        S_mean = sum(S_f.values()) / len(features)
-
-        # 6. 计算微调增量（步长 eta 由前端传入，默认 0.05）
-        eta = float(payload.learning_rate)
-        new_weights = {}
-        for f in features:
-            w = float(weights.get(f, 1.0 / len(features)))
-            sf = S_f[f]
-            if payload.label == "good_match":
-                w = w + eta * (sf - S_mean) * w * (1.0 - w)
-            elif payload.label == "bad_match":
-                w = w - eta * (sf - S_mean) * w * (1.0 - w)
-            new_weights[f] = max(0.01, min(0.99, w)) # 截断，保证不为 0
-            
-        # L1 归一化
-        w_sum = sum(new_weights.values())
-        if w_sum > 0:
-            new_weights = {f: round(w / w_sum, 4) for f, w in new_weights.items()}
-        else:
-            new_weights = {f: round(1.0 / len(features), 4) for f in features}
-            
-        # 7. 更新特征模板的权重
-        cursor.execute("""
-            UPDATE feature_templates
-            SET weights = %s, updated_at = NOW()
-            WHERE id = %s;
-        """, (json.dumps(new_weights), template_id))
-        
-        conn.commit()
-        logger.info(f"🎯 成功基于标注更新权重！Template: {template_id}, 新权重: {new_weights}")
-        return {"success": True, "data": {"updated_weights": new_weights}, "error": None}
-    except Exception as e:
-        conn.rollback()
-        logger.error(f"标注反馈权重微调异常: {e}")
-        return {"success": False, "data": None, "error": f"操作失败: {type(e).__name__}"}
-    finally:
-        cursor.close()
-        db.release(conn)
-
-
-# -------------------------------------------------------------------------
-# 3.8 全市场行情异步强制同步定时任务接口 (支持新参数热重载与手抖重叠过滤)
+# 1. 全市场行情异步强制同步定时任务接口 (支持新参数热重载与手抖重叠过滤)
 # -------------------------------------------------------------------------
 # 全局同步运行状态锁和上一任参数备份，支持新参数热插拔与连续手抖去重
 IS_SYNCING_LOCKED = False
@@ -852,7 +499,8 @@ def get_sync_status():
         logger.error(f"查询同步状态异常: {e}")
         return {"success": False, "data": None, "error": f"操作失败: {type(e).__name__}"}
 
-# 4. 核心同屏对齐比对比对 API (同屏画图神器)
+# -------------------------------------------------------------------------
+# 2. K 线序列化辅助函数
 # -------------------------------------------------------------------------
 def _finite_or_none(row, key: str):
     if key not in row or pd.isna(row[key]):
@@ -861,7 +509,7 @@ def _finite_or_none(row, key: str):
 
 
 def _window_to_bars(df_window: pd.DataFrame, *, include_subpanes: bool = False) -> list:
-    """将特征窗口 DataFrame 序列化为前端 K 线契约所需的 bar 字典列表。"""
+    """将指标窗口 DataFrame 序列化为前端 K 线契约所需的 bar 字典列表。"""
     from backend.app.boll_pattern.pct_b import calc_pct_b
 
     df = df_window
@@ -897,93 +545,6 @@ def _window_to_bars(df_window: pd.DataFrame, *, include_subpanes: bool = False) 
             bar["j"] = _finite_or_none(row, "j")
         bars.append(bar)
     return bars
-
-@app.get("/api/compare/template/{template_id}/stock/{symbol}")
-def compare_template_with_stock(
-    template_id: int = Path(..., description="模板 ID"),
-    symbol: str = Path(..., description="候选股票代码 (如 sz000002)"),
-    end_date: str = Query(..., description="形态对齐截止交易日")
-):
-    """
-    【最强同屏比对 API】：
-    将个股在指定 end_date 的滑动特征窗口，与模板特征矩阵拉平对齐，
-    返回各维度分项得分、DTW 时间扭曲对齐路径、已捕获事件置信度、以及 AI 可解释性研判文本，完美对齐第13章契约！
-    """
-    tpl_manager = TemplateManager()
-    tpl = tpl_manager.get_template_by_id(template_id)
-    if not tpl:
-        raise HTTPException(status_code=404, detail=f"未找到模板 ID: {template_id}")
-        
-    config = tpl["config"]
-    window_size = config.get("window_size", 60)
-    
-    # 1. 载入模板母体特征窗口（统一门面：与候选同源暖机 250 + features）
-    source_symbol = config.get("source_symbol", "sz000002")
-    source_end = datetime.strptime(config.get("source_end", "2026-05-01"), "%Y-%m-%d").date()
-
-    from backend.app.market_pipeline import prepare_stock_frame
-    df_temp_feat = prepare_stock_frame(
-        source_symbol, source_end, level="features", window_days=None,
-    )
-    if df_temp_feat.empty:
-        raise HTTPException(status_code=500, detail="模板母体量价数据加载失败")
-    df_temp_window = df_temp_feat.tail(window_size).copy()
-
-    # 2. 载入候选股票特征窗口
-    target_date = datetime.strptime(end_date, "%Y-%m-%d").date()
-    df_cand_feat = prepare_stock_frame(
-        symbol, target_date, level="features", window_days=None,
-    )
-    if df_cand_feat.empty or len(df_cand_feat) < 120:
-        raise HTTPException(status_code=400, detail=f"候选股 [{symbol}] 数据缺失或未暖机充分")
-    df_cand_window = df_cand_feat.tail(window_size).copy()
-
-    if len(df_cand_window) < window_size:
-        raise HTTPException(status_code=400, detail="候选股滑动窗口特征数据不足")
-
-    # 3. 运行多维相似度计算（注入模板权重和事件序列）
-    sim_engine = SimilarityEngine()
-    template_weights = tpl.get("weights", {}) or {}
-    if not template_weights:
-        template_weights = sim_engine.feature_weights
-    required_events = config.get("required_events", [])
-    report = sim_engine.compute_composite_similarity(
-        df_temp_window, df_cand_window, symbol,
-        feature_weights=template_weights,
-        required_events=required_events,
-    )
-    
-    # 4. 提取今日已匹配高斯模糊事件置信度详情，完美响应前端气泡渲染
-    cand_events = sim_engine.event_engine.detect_all_events(df_cand_window)
-    matched_events_resp = []
-    for evt_type, evt in cand_events.items():
-        matched_events_resp.append({
-            "event_type": evt.event_type,
-            "date": evt.end_date.strftime("%Y-%m-%d") if isinstance(evt.end_date, (date, datetime)) else str(evt.end_date),
-            "confidence": round(evt.confidence, 4),
-            "evidence": evt.evidence
-        })
-
-    # 5. 组装契约响应（抽取通用 bar 序列化函数，消除两段重复循环）
-    temp_bars = _window_to_bars(df_temp_window)
-    cand_bars = _window_to_bars(df_cand_window)
-
-    compare_report = {
-        "template_symbol": source_symbol,
-        "candidate_symbol": symbol,
-        "window_size": window_size,
-        "temp_bars": temp_bars,
-        "cand_bars": cand_bars,
-        "similarity_scores": {
-            "total_score": report["total_score"],
-            "breakdown": report["score_breakdown"]
-        },
-        "alignment_path": report["alignment_path"],
-        "matched_events": matched_events_resp,
-        "explanation_facts": report["explanation_facts"]
-    }
-    
-    return {"success": True, "data": sanitize_numpy(compare_report), "error": None}
 
 
 # -------------------------------------------------------------------------
@@ -1054,7 +615,7 @@ def get_server_logs(lines: int = Query(20, description="读取的尾部日志行
 
 
 # -------------------------------------------------------------------------
-# 5. 布林编排（Pattern）独立 API — 与 DTW 模板扫描并行，不改 search-runs
+# 5. 布林编排（Pattern）API
 # -------------------------------------------------------------------------
 IS_BOLL_PATTERN_SCANNING = False
 _BOLL_PATTERN_SCAN_LOCK = threading.Lock()
@@ -1483,7 +1044,7 @@ def get_boll_pattern_matches(
             SELECT m.id, m.code, s.name, m.pattern_id,
                    COALESCE(bp.name, m.pattern_name) AS pattern_name,
                    COALESCE(bp.period, 'daily') AS period,
-                   m.start_date, m.end_date, m.matched_states, m.score,
+                   m.start_date, m.end_date, m.matched_states, m.score, m.score_detail,
                    m.edge_hits, m.indicator_hits, m.scan_date, m.window_days, m.updated_at,
                    f.id AS favorite_id, COALESCE(f.note, '') AS favorite_note
             {join_sql}
@@ -1514,6 +1075,15 @@ def get_boll_pattern_matches(
                     indicator_hits = []
             if indicator_hits is None:
                 indicator_hits = []
+            score_detail = r.get("score_detail")
+            if isinstance(score_detail, str):
+                import json as _json
+                try:
+                    score_detail = _json.loads(score_detail)
+                except Exception:
+                    score_detail = {}
+            if not isinstance(score_detail, dict):
+                score_detail = {}
             fav_id = r.get("favorite_id")
             items.append({
                 "id": r["id"],
@@ -1526,6 +1096,7 @@ def get_boll_pattern_matches(
                 "end_date": r["end_date"].isoformat() if r["end_date"] else None,
                 "matched_states": r["matched_states"],
                 "score": float(r["score"]) if r["score"] is not None else None,
+                "score_detail": score_detail,
                 "edge_hits": edge_hits,
                 "indicator_hits": indicator_hits,
                 "scan_date": r["scan_date"].isoformat() if r["scan_date"] else None,
@@ -2067,5 +1638,5 @@ def tdx_bridge_ack(
 
 
 # -------------------------------------------------------------------------
-# 服务器生命周期由上方 lifespan 管理（启动初始化默认模板、关闭释放连接池）
+# 服务器生命周期由上方 lifespan 管理（启动检查表结构与种子、关闭释放连接池）
 # -------------------------------------------------------------------------

@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-统一行情准备门面：加载 + 与 compare 一致的暖机回看 + 分层计算。
+统一行情准备门面：加载 + 暖机回看 + 多周期聚合与指标计算。
 
-各模块（compare / bars / 编排扫描 / sentry / backtest）应通过本模块取数，
+各模块（bars 看盘 / 布林编排扫描）应通过本模块取数，
 避免各自选择 lookback 导致布林三轨不一致。
 """
 
@@ -17,10 +17,9 @@ import numpy as np
 
 from backend.app.boll_pattern.pct_b import calc_pct_b
 from backend.app.core import db
-from backend.app.feature_engine.engine import calculate_features
 from backend.app.indicator_engine.engine import apply_boll, calculate_indicators
 
-# 与 /api/compare/template/.../stock/... 中 lookback_days=250 锁死一致
+# 看盘默认最小日历暖机回看天数（250 日）
 COMPARE_LOOKBACK_DAYS = 250
 
 # 看盘多周期：指标暖机所需的「当前周期」根数（ADR 0005）
@@ -33,7 +32,7 @@ _PERIOD_CALENDAR_FACTOR = {
     "monthly": 32,
 }
 
-PipelineLevel = Literal["indicators", "features", "pattern"]
+PipelineLevel = Literal["indicators", "pattern"]
 ChartPeriod = Literal["daily", "weekly", "monthly"]
 
 
@@ -277,7 +276,7 @@ def load_stock_bars(code: str, end_date: date, lookback_days: int = COMPARE_LOOK
     return load_daily_bars(code, start_date, end_date)
 
 
-def _apply_level(df: pd.DataFrame, code: str, level: PipelineLevel) -> pd.DataFrame:
+def _apply_level(df: pd.DataFrame, level: PipelineLevel) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame()
 
@@ -285,8 +284,6 @@ def _apply_level(df: pd.DataFrame, code: str, level: PipelineLevel) -> pd.DataFr
     if out.empty:
         return pd.DataFrame()
 
-    if level == "features":
-        return calculate_features(out, code)
     if level == "pattern":
         out = out.copy()
         out["pct_b"] = calc_pct_b(out["close"], out["boll_upper"], out["boll_lower"])
@@ -300,7 +297,7 @@ def prepare_stock_frame(
     code: str,
     end_date: date,
     *,
-    level: PipelineLevel = "features",
+    level: PipelineLevel = "pattern",
     window_days: int | None = None,
     display_calendar_days: int | None = None,
     lookback_days: int = COMPARE_LOOKBACK_DAYS,
@@ -308,12 +305,11 @@ def prepare_stock_frame(
     """
     准备单股计算帧（点截止日）。
 
-    - 计算加载日历回看：固定 max(lookback_days, COMPARE_LOOKBACK_DAYS)，默认即 250（compare）。
+    - 计算加载日历回看：固定 max(lookback_days, COMPARE_LOOKBACK_DAYS)，默认即 250。
     - level:
         indicators — OHLCV + 指标（含布林三轨）
-        features   — 再跑特征工程（DTW/compare/sentry 主路径）
         pattern    — indicators + pct_b（不含 zone；zone 由编排 effective 尺子现算）
-    - window_days: 若给定，返回末尾 N 根交易日（与 compare 的 tail(window_size) 一致）
+    - window_days: 若给定，返回末尾 N 根交易日
     - display_calendar_days: 若给定，再按日历截展示窗
     """
     code = code.lower().strip()
@@ -321,7 +317,7 @@ def prepare_stock_frame(
         lookback_days = COMPARE_LOOKBACK_DAYS
 
     df_raw = load_stock_bars(code, end_date, lookback_days=lookback_days)
-    df = _apply_level(df_raw, code, level)
+    df = _apply_level(df_raw, level)
 
     if window_days is not None and window_days > 0:
         df = df.tail(int(window_days)).copy()
@@ -332,23 +328,3 @@ def prepare_stock_frame(
         df = df.loc[dates >= display_start].copy()
 
     return df.reset_index(drop=True)
-
-
-def prepare_stock_history(
-    code: str,
-    start_date: date,
-    end_date: date,
-    *,
-    level: PipelineLevel = "features",
-    warmup_days: int = COMPARE_LOOKBACK_DAYS,
-) -> pd.DataFrame:
-    """
-    准备区间全历史帧（回测预载）：在 start 前再暖机 warmup_days（默认 250）日历日，
-    一次算完 indicators/features，调用方按日切片防未来函数。
-    """
-    code = code.lower().strip()
-    if warmup_days < COMPARE_LOOKBACK_DAYS:
-        warmup_days = COMPARE_LOOKBACK_DAYS
-    padded_start = start_date - timedelta(days=int(warmup_days))
-    df_raw = load_daily_bars(code, padded_start, end_date)
-    return _apply_level(df_raw, code, level).reset_index(drop=True)

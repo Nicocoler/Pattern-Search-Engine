@@ -57,9 +57,7 @@ class Settings:
     except ValueError:
         BOLL_SCAN_WORKERS: int = 3
 
-    # 形态剪枝与除权检测阈值（集中管理，避免散落魔法数字）
-    BOLL_PRUNE_THRESHOLD: float = 0.045      # 候选窗口内收盘距布林中轨最小绝对偏离，大于此值直接剪枝
+    # 除权检测阈值（集中管理，避免散落魔法数字）
     DIRTY_FACTOR_PRICE_DIFF: float = 0.015   # 前复权收盘价自交叉比对差分阈值，超过视为发生除权
-    FEEDBACK_DEFAULT_ETA: float = 0.05       # 反馈权重微调默认步长（可被前端 learning_rate 覆盖）
 
 settings = Settings()

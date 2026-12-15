@@ -9,7 +9,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# 依赖均有 manylinux wheel（含 dtaidistance/numba），无需 gcc；省掉国内 apt 拉编译器的数分钟
+# 依赖均有 manylinux wheel，无需 gcc；省掉国内 apt 拉编译器的数分钟
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
