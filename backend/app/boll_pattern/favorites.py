@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS pattern_match_favorite (
     end_date DATE NOT NULL,
     matched_states TEXT NOT NULL,
     score NUMERIC(10, 4),
+    score_detail JSONB NOT NULL DEFAULT '{}'::jsonb,
     edge_hits JSONB NOT NULL DEFAULT '[]'::jsonb,
     indicator_hits JSONB NOT NULL DEFAULT '[]'::jsonb,
     scan_date DATE,
@@ -47,6 +48,12 @@ def ensure_favorite_table() -> None:
             ADD COLUMN IF NOT EXISTS indicator_hits JSONB NOT NULL DEFAULT '[]'::jsonb;
             """
         )
+        cur.execute(
+            """
+            ALTER TABLE pattern_match_favorite
+            ADD COLUMN IF NOT EXISTS score_detail JSONB NOT NULL DEFAULT '{}'::jsonb;
+            """
+        )
         conn.commit()
 
 
@@ -59,6 +66,17 @@ def _parse_json_list(raw: Any) -> list:
     if raw is None:
         return []
     return list(raw) if isinstance(raw, (list, tuple)) else []
+
+
+def _parse_json_dict(raw: Any) -> dict:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return {}
+    if raw is None:
+        return {}
+    return dict(raw) if isinstance(raw, dict) else {}
 
 
 def _parse_edge_hits(raw: Any) -> list:
@@ -77,6 +95,7 @@ def _row_to_item(r: dict) -> dict:
         "end_date": r["end_date"].isoformat() if r.get("end_date") else None,
         "matched_states": r.get("matched_states") or "",
         "score": float(r["score"]) if r.get("score") is not None else None,
+        "score_detail": _parse_json_dict(r.get("score_detail")),
         "edge_hits": _parse_edge_hits(r.get("edge_hits")),
         "indicator_hits": _parse_json_list(r.get("indicator_hits")),
         "scan_date": r["scan_date"].isoformat() if r.get("scan_date") else None,
@@ -100,7 +119,7 @@ def list_favorites(*, limit: int = 200, offset: int = 0) -> tuple[list[dict], in
         cur.execute(
             """
             SELECT id, code, name, pattern_id, pattern_name, period,
-                   start_date, end_date, matched_states, score, edge_hits,
+                   start_date, end_date, matched_states, score, score_detail, edge_hits,
                    indicator_hits, scan_date, window_days, source_match_id, note,
                    favorited_at, updated_at
             FROM pattern_match_favorite
@@ -129,6 +148,7 @@ def add_favorite(payload: dict) -> dict:
 
     edge_hits = payload.get("edge_hits") or []
     indicator_hits = payload.get("indicator_hits") or []
+    score_detail = payload.get("score_detail") or {}
     note = payload.get("note")
     score = payload.get("score")
 
@@ -137,12 +157,12 @@ def add_favorite(payload: dict) -> dict:
             """
             INSERT INTO pattern_match_favorite (
                 code, name, pattern_id, pattern_name, period,
-                start_date, end_date, matched_states, score, edge_hits,
+                start_date, end_date, matched_states, score, score_detail, edge_hits,
                 indicator_hits, scan_date, window_days, source_match_id, note,
                 favorited_at, updated_at
             ) VALUES (
                 %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s,
                 %s, %s, %s, %s, COALESCE(%s, ''),
                 NOW(), NOW()
             )
@@ -152,6 +172,7 @@ def add_favorite(payload: dict) -> dict:
                 period = EXCLUDED.period,
                 matched_states = EXCLUDED.matched_states,
                 score = EXCLUDED.score,
+                score_detail = EXCLUDED.score_detail,
                 edge_hits = EXCLUDED.edge_hits,
                 indicator_hits = EXCLUDED.indicator_hits,
                 scan_date = EXCLUDED.scan_date,
@@ -164,7 +185,7 @@ def add_favorite(payload: dict) -> dict:
                 END,
                 updated_at = NOW()
             RETURNING id, code, name, pattern_id, pattern_name, period,
-                      start_date, end_date, matched_states, score, edge_hits,
+                      start_date, end_date, matched_states, score, score_detail, edge_hits,
                       indicator_hits, scan_date, window_days, source_match_id, note,
                       favorited_at, updated_at;
             """,
@@ -178,6 +199,7 @@ def add_favorite(payload: dict) -> dict:
                 end_date,
                 str(payload.get("matched_states") or ""),
                 float(score) if score is not None else None,
+                Json(score_detail if isinstance(score_detail, dict) else {}),
                 Json(edge_hits),
                 Json(indicator_hits),
                 payload.get("scan_date"),
@@ -229,7 +251,7 @@ def update_favorite_note(favorite_id: int, note: str) -> dict | None:
             SET note = %s, updated_at = NOW()
             WHERE id = %s
             RETURNING id, code, name, pattern_id, pattern_name, period,
-                      start_date, end_date, matched_states, score, edge_hits,
+                      start_date, end_date, matched_states, score, score_detail, edge_hits,
                       indicator_hits, scan_date, window_days, source_match_id, note,
                       favorited_at, updated_at;
             """,

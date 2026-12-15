@@ -30,7 +30,7 @@ from backend.app.boll_pattern.repository import (
     normalize_bar_period,
     seed_from_yaml,
 )
-from backend.app.boll_pattern.scoring import score_match_from_window
+from backend.app.boll_pattern.scoring import score_match_detail_from_window
 from backend.app.boll_pattern.zone import apply_denoise_to_states, state_string, zones_from_series
 from backend.app.chart_subpane import apply_kdj
 from backend.app.core import db
@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS pattern_match_result (
     end_date DATE NOT NULL,
     matched_states TEXT NOT NULL,
     score NUMERIC(10, 4),
+    score_detail JSONB NOT NULL DEFAULT '{}'::jsonb,
     edge_hits JSONB NOT NULL DEFAULT '[]'::jsonb,
     indicator_hits JSONB NOT NULL DEFAULT '[]'::jsonb,
     scan_date DATE NOT NULL,
@@ -165,6 +166,15 @@ def _ensure_indicator_hits_column(cur) -> None:
     )
 
 
+def _ensure_score_detail_column(cur) -> None:
+    cur.execute(
+        """
+        ALTER TABLE pattern_match_result
+        ADD COLUMN IF NOT EXISTS score_detail JSONB NOT NULL DEFAULT '{}'::jsonb;
+        """
+    )
+
+
 class BollPatternScanner:
     def __init__(self, yaml_path: str | None = None):
         self.yaml_path = yaml_path
@@ -189,6 +199,7 @@ class BollPatternScanner:
             cur.execute(ENSURE_TABLES_SQL)
             _ensure_edge_hits_column(cur)
             _ensure_indicator_hits_column(cur)
+            _ensure_score_detail_column(cur)
             conn.commit()
         from backend.app.boll_pattern.favorites import ensure_favorite_table
         ensure_favorite_table()
@@ -407,6 +418,7 @@ class BollPatternScanner:
         rows = []
         for m in matches:
             score = m.get("score")
+            score_detail = m.get("score_detail") or {}
             edge_hits = m.get("edge_hits") or []
             indicator_hits = m.get("indicator_hits") or []
             rows.append((
@@ -417,6 +429,7 @@ class BollPatternScanner:
                 m["end_date"],
                 m["matched_states"],
                 float(score) if score is not None else None,
+                Json(score_detail),
                 Json(edge_hits),
                 Json(indicator_hits),
                 scan_date,
@@ -425,7 +438,7 @@ class BollPatternScanner:
         sql = """
             INSERT INTO pattern_match_result (
                 code, pattern_id, pattern_name, start_date, end_date,
-                matched_states, score, edge_hits, indicator_hits,
+                matched_states, score, score_detail, edge_hits, indicator_hits,
                 scan_date, window_days, created_at, updated_at
             )
             VALUES %s
@@ -433,6 +446,7 @@ class BollPatternScanner:
                 pattern_name = EXCLUDED.pattern_name,
                 matched_states = EXCLUDED.matched_states,
                 score = EXCLUDED.score,
+                score_detail = EXCLUDED.score_detail,
                 edge_hits = EXCLUDED.edge_hits,
                 indicator_hits = EXCLUDED.indicator_hits,
                 scan_date = EXCLUDED.scan_date,
@@ -444,7 +458,7 @@ class BollPatternScanner:
                 cur,
                 sql,
                 rows,
-                template="(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())",
+                template="(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())",
                 page_size=200,
             )
             conn.commit()
@@ -523,17 +537,24 @@ class BollPatternScanner:
             else:
                 for m in hits:
                     m.setdefault("indicator_hits", [])
-            win_for_score = win.copy()
-            win_for_score["zone"] = match_zones
             for m in hits:
                 try:
-                    m["score"] = score_match_from_window(m, win_for_score, df_full)
+                    detail = score_match_detail_from_window(
+                        m,
+                        win,
+                        df_full,
+                        zones_override=match_zones,
+                        zone_thresholds=pat["zone_thresholds"],
+                    )
+                    m["score"] = float(detail["score"])
+                    m["score_detail"] = {k: v for k, v in detail.items() if k != "score"}
                 except Exception as ex:
                     logger.warning(
                         "打分失败 code=%s pattern=%s: %s",
                         code, m.get("pattern_id"), ex,
                     )
                     m["score"] = None
+                    m["score_detail"] = {}
                 all_matches.append(m)
 
         n_matches = self.upsert_matches(code, all_matches, scan_date, window_days)
@@ -639,13 +660,20 @@ class BollPatternScanner:
         else:
             for m in hits:
                 m.setdefault("indicator_hits", [])
-        win_for_score = win.copy()
-        win_for_score["zone"] = match_zones
         out_matches: list[dict[str, Any]] = []
         for m in hits:
             score = None
+            score_detail: dict[str, Any] = {}
             try:
-                score = score_match_from_window(m, win_for_score, df_full)
+                detail = score_match_detail_from_window(
+                    m,
+                    win,
+                    df_full,
+                    zones_override=match_zones,
+                    zone_thresholds=zt,
+                )
+                score = float(detail["score"])
+                score_detail = {k: v for k, v in detail.items() if k != "score"}
             except Exception as ex:
                 logger.warning(
                     "试跑打分失败 code=%s pattern=%s: %s",
@@ -660,6 +688,7 @@ class BollPatternScanner:
                 "end_date": end_d.isoformat() if hasattr(end_d, "isoformat") else str(end_d),
                 "matched_states": m["matched_states"],
                 "score": score,
+                "score_detail": score_detail,
                 "start_idx": int(m["start_idx"]),
                 "end_idx": int(m["end_idx"]),
                 "edge_hits": m.get("edge_hits") or [],
