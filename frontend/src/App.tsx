@@ -3936,33 +3936,56 @@ export default function App() {
                             </button>
                           ) : null}
                         </div>
-                        <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: '0.15rem', lineHeight: 1.35 }}>
-                          {CHART_PERIOD_LABEL[chartPeriod]}K
-                          {selectedBollMatch ? (
-                            <>
-                              {' · '}
-                              {selectedBollMatch.pattern_name} | {selectedBollMatch.start_date} ~ {selectedBollMatch.end_date}
-                              {' | score '}
-                              {selectedBollMatch.score != null ? Number(selectedBollMatch.score).toFixed(2) : '—'}
-                              {(() => {
-                                const sd = formatBollScoreDetail(selectedBollMatch.score_detail);
-                                if (!sd) return null;
-                                return (
-                                  <span className="boll-score-detail-pill" title={sd.tooltip}>
-                                    {sd.inline}
-                                  </span>
-                                );
-                              })()}
-                              {bollChartSource === 'preview' ? ' | 不落库' : ''}
-                            </>
-                          ) : (
-                            <>
-                              {' · '}
-                              窗口内无匹配
-                              {bollPreviewMeta?.asOf ? ` | as_of ${bollPreviewMeta.asOf}` : ''}
-                              {' | 不落库'}
-                            </>
-                          )}
+                        <div className="boll-chart-meta">
+                          <span className="boll-chart-meta__summary">
+                            {CHART_PERIOD_LABEL[chartPeriod]}K
+                            {selectedBollMatch ? (
+                              <>
+                                {' · '}
+                                {selectedBollMatch.pattern_name}
+                                <span className="boll-chart-meta__sep">|</span>
+                                <span className="boll-chart-meta__dates">
+                                  {selectedBollMatch.start_date} ~ {selectedBollMatch.end_date}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                {' · '}
+                                窗口内无匹配
+                                {bollPreviewMeta?.asOf ? (
+                                  <>
+                                    <span className="boll-chart-meta__sep">|</span>
+                                    <span className="boll-chart-meta__dates">as_of {bollPreviewMeta.asOf}</span>
+                                  </>
+                                ) : null}
+                              </>
+                            )}
+                          </span>
+                          {selectedBollMatch ? (() => {
+                            const sd = formatBollScoreDetail(selectedBollMatch.score_detail);
+                            const scoreText = selectedBollMatch.score != null
+                              ? Number(selectedBollMatch.score).toFixed(2)
+                              : '—';
+                            return (
+                              <span
+                                className={`boll-score-detail-pill${sd ? ' is-interactive' : ''}`}
+                                title={sd?.tooltip}
+                              >
+                                <span className="boll-score-detail-pill__total">
+                                  评分 {scoreText}
+                                </span>
+                                {sd ? (
+                                  <>
+                                    <span className="boll-score-detail-pill__divider" aria-hidden="true" />
+                                    <span className="boll-score-detail-pill__parts">{sd.inline}</span>
+                                  </>
+                                ) : null}
+                              </span>
+                            );
+                          })() : null}
+                          {bollChartSource === 'preview' ? (
+                            <span className="boll-chart-meta__tag">不落库</span>
+                          ) : null}
                         </div>
                         {selectedBollMatch?.favorited && selectedBollMatch.favorite_id ? (
                           <div className="boll-fav-note-row">

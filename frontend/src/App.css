@@ -358,17 +358,84 @@ body {
   cursor: help;
 }
 
-.boll-score-detail-pill {
-  display: inline-block;
-  margin-left: 0.4rem;
-  padding: 0.04rem 0.4rem;
-  border-radius: 4px;
+.boll-chart-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.55rem;
+  margin-top: 0.3rem;
+  font-size: 0.72rem;
+  color: #94a3b8;
+  line-height: 1.4;
+}
+
+.boll-chart-meta__summary {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.15rem 0;
+}
+
+.boll-chart-meta__sep {
+  margin: 0 0.4rem;
+  color: rgba(148, 163, 184, 0.4);
+}
+
+.boll-chart-meta__dates {
+  font-variant-numeric: tabular-nums;
+}
+
+.boll-chart-meta__tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.45rem;
+  border-radius: 5px;
   font-size: 0.68rem;
-  color: #cbd5e1;
-  background: rgba(255, 255, 255, 0.04);
+  color: #94a3b8;
+  background: rgba(148, 163, 184, 0.08);
   border: 1px solid rgba(148, 163, 184, 0.2);
+  line-height: 1.3;
+}
+
+.boll-score-detail-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.38rem;
+  padding: 0.14rem 0.52rem;
+  border-radius: 6px;
+  font-size: 0.7rem;
+  line-height: 1.35;
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.07);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.boll-score-detail-pill.is-interactive {
   cursor: help;
-  vertical-align: baseline;
+}
+
+.boll-score-detail-pill.is-interactive:hover {
+  background: rgba(148, 163, 184, 0.12);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.boll-score-detail-pill__total {
+  color: #fbbf24;
+  font-weight: 600;
+}
+
+.boll-score-detail-pill__divider {
+  width: 1px;
+  height: 0.72rem;
+  background: rgba(148, 163, 184, 0.28);
+  flex-shrink: 0;
+}
+
+.boll-score-detail-pill__parts {
+  color: #cbd5e1;
 }
 
 .high-score {
