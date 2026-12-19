@@ -22,11 +22,13 @@ import {
   GripVertical,
   Ruler,
   History,
+  ClipboardCheck,
   X
 } from 'lucide-react';
 import './App.css';
 import { DatePickerField } from './components/DatePickerField';
 import PseHistoryTab from './components/PseHistoryTab';
+import PseReviewTab from './components/PseReviewTab';
 
 // -----------------------------------------------------------------------------
 // 1. 类型定义 (TypeScript Interface)
@@ -978,7 +980,7 @@ export default function App() {
   const apiBase =
     (import.meta.env.VITE_API_BASE as string | undefined) ??
     (import.meta.env.DEV ? 'http://localhost:8000' : '');
-  const [activeTab, setActiveTab] = useState<'settings' | 'boll_pattern' | 'stock_view' | 'pse_history'>('boll_pattern');
+  const [activeTab, setActiveTab] = useState<'settings' | 'boll_pattern' | 'stock_view' | 'pse_history' | 'pse_review'>('boll_pattern');
   const [toast, setToast] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncingToday, setSyncingToday] = useState(false);
@@ -3502,6 +3504,12 @@ export default function App() {
           <Search size={16} /> 个股走势
         </button>
         <button
+          className={`tab-btn ${activeTab === 'pse_review' ? 'active' : ''}`}
+          onClick={() => setActiveTab('pse_review')}
+        >
+          <ClipboardCheck size={16} /> 每日复盘
+        </button>
+        <button
           className={`tab-btn ${activeTab === 'pse_history' ? 'active' : ''}`}
           onClick={() => setActiveTab('pse_history')}
         >
@@ -5135,6 +5143,9 @@ export default function App() {
 
           {/* ==================== 4. PSE 扫描历史 Tab (M1-10 / M1-11) ==================== */}
           {activeTab === 'pse_history' && <PseHistoryTab apiBase={apiBase} />}
+
+          {/* ==================== 5. PSE 每日复盘工作台 Tab (M2-08～M2-10) ==================== */}
+          {activeTab === 'pse_review' && <PseReviewTab apiBase={apiBase} />}
 
         </section>
       </main>

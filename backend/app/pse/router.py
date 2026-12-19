@@ -35,6 +35,14 @@ from backend.app.pse.common import (
 )
 from backend.app.pse.queries import get_candidate_detail, list_run_candidates
 from backend.app.pse.replay import build_replay_bars
+from backend.app.pse.reviews import (
+    get_preferences,
+    get_review_detail,
+    list_review_history,
+    list_reviews,
+    perform_review_action,
+    update_preferences,
+)
 from backend.app.pse.runner import execute_scan_run
 from backend.app.pse.runs import (
     create_or_get_scan_run,
@@ -42,6 +50,7 @@ from backend.app.pse.runs import (
     get_scan_run_by_request_id,
     list_scan_runs,
 )
+from backend.app.pse.stats import compute_daily_stats
 
 router = APIRouter(prefix="/api/pse/v1", tags=["PSE"])
 
@@ -227,5 +236,155 @@ def get_evidence_bars(
             to_date=to_date,
         )
         return _ok(data)
+    except PseError as ex:
+        return _err(ex)
+
+
+# -----------------------------------------------------------------------------
+# M2 每日复盘工作台、偏好与统计
+# -----------------------------------------------------------------------------
+
+
+class ReviewActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op_id: UUID
+    expected_version: int = Field(ge=1)
+    target_date: str
+    code: str
+    candidate_id: str | None = None
+    evidence_id: str
+    client: Literal["web", "desktop"] = "web"
+    action: Literal["rate", "skip", "reopen", "undo", "annotate", "schedule", "cancel_schedule"]
+    grade: Literal["perfect", "good", "near", "reject"] | None = None
+    note: str | None = None
+    view_state: dict[str, Any] | None = None
+    revision_id: str | None = None
+    kind: Literal["once", "continuous"] | None = None
+    offset_sessions: int | None = None
+    due_date: str | None = None
+    followup_id: str | None = None
+
+
+class PreferencesPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op_id: UUID
+    expected_version: int = Field(ge=1)
+    auto_near: bool | None = None
+    blind: bool | None = None
+    layout: dict[str, Any] | None = None
+
+
+@router.get("/reviews")
+def get_reviews(
+    target_date: str | None = Query(default=None),
+    state: str | None = Query(default=None),
+    source: str | None = Query(default=None),
+    group: str = Query(default="today"),
+    limit: int = Query(default=50),
+    offset: int = Query(default=0),
+):
+    try:
+        return _ok(
+            list_reviews(
+                target_date=target_date,
+                state=state,
+                source=source,
+                group=group,
+                limit=limit,
+                offset=offset,
+            )
+        )
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.get("/reviews/{task_id}")
+def get_review(task_id: str):
+    try:
+        tid = parse_id_int(task_id, field_name="task_id")
+        return _ok(get_review_detail(tid))
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.post("/reviews/{task_id}/actions")
+def post_review_action(task_id: str, body: ReviewActionRequest):
+    try:
+        tid = parse_id_int(task_id, field_name="task_id")
+        cid = parse_id_int(body.candidate_id, field_name="candidate_id") if body.candidate_id is not None else None
+        eid = parse_id_int(body.evidence_id, field_name="evidence_id")
+        rev_id = parse_id_int(body.revision_id, field_name="revision_id") if body.revision_id is not None else None
+        fu_id = parse_id_int(body.followup_id, field_name="followup_id") if body.followup_id is not None else None
+        data = perform_review_action(
+            tid,
+            op_id=str(body.op_id),
+            expected_version=body.expected_version,
+            target_date=body.target_date,
+            code=body.code,
+            candidate_id=cid,
+            evidence_id=eid,
+            client=body.client,
+            action=body.action,
+            grade=body.grade,
+            note=body.note,
+            view_state=body.view_state,
+            revision_id=rev_id,
+            kind=body.kind,
+            offset_sessions=body.offset_sessions,
+            due_date=body.due_date,
+            followup_id=fu_id,
+        )
+        return _ok(data)
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.get("/reviews/{task_id}/history")
+def get_review_history(
+    task_id: str,
+    limit: int = Query(default=50),
+    offset: int = Query(default=0),
+):
+    try:
+        tid = parse_id_int(task_id, field_name="task_id")
+        return _ok(list_review_history(tid, limit=limit, offset=offset))
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.get("/preferences")
+def read_preferences():
+    try:
+        return _ok(get_preferences())
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.patch("/preferences")
+def patch_preferences(body: PreferencesPatchRequest):
+    try:
+        data = update_preferences(
+            op_id=str(body.op_id),
+            expected_version=body.expected_version,
+            auto_near=body.auto_near,
+            blind=body.blind,
+            layout=body.layout,
+        )
+        return _ok(data)
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.get("/stats/daily")
+def get_daily_stats(
+    target_date: str | None = Query(default=None),
+    scope: str = Query(default="workload"),
+    run_id: str | None = Query(default=None),
+):
+    try:
+        rid = parse_id_int(run_id, field_name="run_id") if run_id is not None else None
+        return _ok(compute_daily_stats(target_date=target_date, scope=scope, run_id=rid))
     except PseError as ex:
         return _err(ex)

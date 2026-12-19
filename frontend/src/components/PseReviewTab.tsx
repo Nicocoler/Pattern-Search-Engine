@@ -1,0 +1,863 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import ReactECharts from 'echarts-for-react';
+import {
+  CheckCircle2,
+  Copy,
+  RotateCcw,
+  CalendarClock,
+  EyeOff,
+  Eye,
+  BarChart3,
+  AlertTriangle,
+  MessageSquare,
+} from 'lucide-react';
+
+type ReviewGrade = 'perfect' | 'good' | 'near' | 'reject';
+type ReviewState = 'pending' | 'rated' | 'skipped' | 'withdrawn';
+type QueueTab = 'new' | 'followup' | 'backlog' | 'all' | 'done' | 'report';
+
+type ReviewTask = {
+  task_id: string;
+  target_date: string;
+  code: string;
+  name?: string;
+  version: number;
+  candidate_id: string | null;
+  evidence_id: string;
+  sources: string[];
+  state: ReviewState;
+  grade: ReviewGrade | null;
+  note?: string;
+  position: number;
+  processed_at: string | null;
+  score?: number | null;
+  rank_all?: number | null;
+  rank_new?: number | null;
+  candidate_status?: string | null;
+};
+
+type ReviewFollowup = {
+  followup_id: string;
+  code: string;
+  source_task_id: string;
+  due_date: string;
+  kind: 'once' | 'continuous';
+  state: 'active' | 'done' | 'cancelled';
+  is_auto: boolean;
+};
+
+type ReviewDetail = {
+  task: ReviewTask;
+  sample: { sample_id: string; grade: ReviewGrade | null; note: string; state: string } | null;
+  followups: ReviewFollowup[];
+  revisions: { revision_id: string; action: string; undo_of: string | null; created_at: string }[];
+};
+
+type DailyStats = {
+  target_date: string | null;
+  scope: string;
+  run_id: string | null;
+  total: number;
+  pending: number;
+  skipped: number;
+  rated: number;
+  perfect: number;
+  good: number;
+  near: number;
+  reject: number;
+  completion: number | null;
+  coverage: number | null;
+  approval: number | null;
+  perfect_rate: number | null;
+};
+
+type Preferences = {
+  auto_near: boolean;
+  blind: boolean;
+  layout: Record<string, unknown>;
+  version: number;
+};
+
+type ReplayBar = {
+  date: string;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  close: number | null;
+  volume: number;
+  boll_mid: number | null;
+  boll_upper: number | null;
+  boll_lower: number | null;
+  macd: number | null;
+  k: number | null;
+  d: number | null;
+  j: number | null;
+};
+
+type ReplayData = {
+  evidence_id: string;
+  code: string;
+  as_of: string;
+  mode: string;
+  period: string;
+  view: 'as_of' | 'after';
+  cutoff: string | null;
+  bars: ReplayBar[];
+};
+
+const GRADE_LABEL: Record<ReviewGrade, string> = {
+  perfect: '完美',
+  good: '符合',
+  near: '差一点',
+  reject: '不符合',
+};
+
+const GRADE_COLOR: Record<ReviewGrade, string> = {
+  perfect: '#10b981',
+  good: '#3b82f6',
+  near: '#f59e0b',
+  reject: '#ef4444',
+};
+
+function makeUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (ch) => {
+    const r = (Math.random() * 16) | 0;
+    const v = ch === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+function fmtPct(val: number | null | undefined): string {
+  if (val === null || val === undefined) return '暂无数据';
+  return `${(val * 100).toFixed(1)}%`;
+}
+
+async function safeJson(res: Response) {
+  const txt = await res.text();
+  try {
+    return JSON.parse(txt);
+  } catch {
+    return null;
+  }
+}
+
+export default function PseReviewTab({ apiBase }: { apiBase: string }) {
+  const [queueTab, setQueueTab] = useState<QueueTab>('all');
+  const [tradeDate, setTradeDate] = useState<string | null>(null);
+  const [stale, setStale] = useState(false);
+  const [tasks, setTasks] = useState<ReviewTask[]>([]);
+  const [currentTaskId, setCurrentTaskId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<ReviewDetail | null>(null);
+  const [stats, setStats] = useState<DailyStats | null>(null);
+  const [prefs, setPrefs] = useState<Preferences>({ auto_near: false, blind: false, layout: {}, version: 1 });
+  const [listCollapsed, setListCollapsed] = useState(false);
+  const [period, setPeriod] = useState<'daily' | 'weekly' | 'monthly'>('daily');
+  const [view, setView] = useState<'as_of' | 'after'>('as_of');
+  const [bars, setBars] = useState<ReplayData | null>(null);
+  const [chartReady, setChartReady] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [lastAction, setLastAction] = useState<{ taskId: string; code: string; revisionId: string } | null>(null);
+  const [noteOpen, setNoteOpen] = useState<'current' | 'previous' | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleKind, setScheduleKind] = useState<'once' | 'continuous'>('once');
+  const chartReqRef = useRef(0);
+
+  const currentTask = useMemo(
+    () => tasks.find((t) => t.task_id === currentTaskId) || detail?.task || null,
+    [tasks, currentTaskId, detail],
+  );
+
+  const loadStats = useCallback(
+    async (td?: string | null) => {
+      const qs = new URLSearchParams({ scope: 'workload' });
+      if (td) qs.set('target_date', td);
+      const res = await fetch(`${apiBase}/api/pse/v1/stats/daily?${qs.toString()}`);
+      const json = await safeJson(res);
+      if (res.ok && json?.success) {
+        setStats(json.data as DailyStats);
+      }
+    },
+    [apiBase],
+  );
+
+  const loadPrefs = useCallback(async () => {
+    const res = await fetch(`${apiBase}/api/pse/v1/preferences`);
+    const json = await safeJson(res);
+    if (res.ok && json?.success && json.data) {
+      setPrefs(json.data as Preferences);
+    }
+  }, [apiBase]);
+
+  const loadQueue = useCallback(
+    async (preserveTaskId?: string | null) => {
+      const groupParam = queueTab === 'backlog' ? 'backlog' : 'today';
+      const qs = new URLSearchParams({ group: groupParam, limit: '200', offset: '0' });
+      if (queueTab === 'followup') qs.set('source', 'followup');
+      const res = await fetch(`${apiBase}/api/pse/v1/reviews?${qs.toString()}`);
+      const json = await safeJson(res);
+      if (!res.ok || !json?.success) {
+        setErrorMsg(json?.error?.message || `读取复盘任务失败（HTTP ${res.status}）`);
+        setTasks([]);
+        return;
+      }
+      setErrorMsg(null);
+      const data = json.data;
+      setTradeDate(data.trade_date || null);
+      setStale(Boolean(data.stale));
+      const allItems: ReviewTask[] = data.items || [];
+      let filtered = allItems;
+      if (queueTab === 'new') {
+        filtered = allItems.filter((t) => t.sources.some((s) => ['initial', 'first', 'returning', 'gap'].includes(s)));
+      } else if (queueTab === 'done') {
+        filtered = allItems.filter((t) => t.state === 'rated' || t.state === 'skipped');
+      }
+      setTasks(filtered);
+      setCurrentTaskId((prev) => {
+        const want = preserveTaskId ?? prev;
+        if (want && filtered.some((t) => t.task_id === want)) return want;
+        if (data.resume_task_id && filtered.some((t) => t.task_id === data.resume_task_id)) {
+          return data.resume_task_id;
+        }
+        return filtered[0]?.task_id || null;
+      });
+      await loadStats(data.trade_date || null);
+    },
+    [apiBase, queueTab, loadStats],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (cancelled) return;
+      loadPrefs();
+      loadQueue();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadPrefs, loadQueue]);
+
+  // 加载当前任务详情与行情（严格隔离迟到响应）
+  useEffect(() => {
+    const seq = ++chartReqRef.current;
+    Promise.resolve().then(() => {
+      if (chartReqRef.current !== seq) return;
+      if (!currentTaskId) {
+        setDetail(null);
+        setBars(null);
+        setChartReady(false);
+        return;
+      }
+      setChartReady(false);
+      fetch(`${apiBase}/api/pse/v1/reviews/${encodeURIComponent(currentTaskId)}`)
+        .then((res) => safeJson(res))
+        .then((json) => {
+          if (chartReqRef.current !== seq) return;
+          if (!json?.success || !json.data) return;
+          const det = json.data as ReviewDetail;
+          setDetail(det);
+          const evId = det.task.evidence_id;
+          return fetch(
+            `${apiBase}/api/pse/v1/evidence/${encodeURIComponent(evId)}/bars?period=${period}&view=${view}`,
+          )
+            .then((r) => safeJson(r))
+            .then((bj) => {
+              if (chartReqRef.current !== seq) return;
+              if (bj?.success && bj.data) {
+                setBars(bj.data as ReplayData);
+                setChartReady(true);
+              }
+            });
+        })
+        .catch(() => {
+          if (chartReqRef.current === seq) {
+            setErrorMsg('加载任务图表失败');
+          }
+        });
+    });
+  }, [apiBase, currentTaskId, period, view]);
+
+  const togglePref = useCallback(
+    async (field: 'auto_near' | 'blind') => {
+      const res = await fetch(`${apiBase}/api/pse/v1/preferences`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          op_id: makeUuid(),
+          expected_version: prefs.version,
+          [field]: !prefs[field],
+        }),
+      });
+      const json = await safeJson(res);
+      if (res.ok && json?.success && json.data) {
+        setPrefs(json.data as Preferences);
+      } else {
+        setErrorMsg(json?.error?.message || '更新偏好失败');
+      }
+    },
+    [apiBase, prefs],
+  );
+
+  const submitAction = useCallback(
+    async (
+      target: ReviewTask,
+      payload: Record<string, unknown>,
+      { autoAdvance = false }: { autoAdvance?: boolean } = {},
+    ) => {
+      if (saving) return;
+      setSaving(true);
+      setErrorMsg(null);
+      setNotice(null);
+      try {
+        const res = await fetch(`${apiBase}/api/pse/v1/reviews/${encodeURIComponent(target.task_id)}/actions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            op_id: makeUuid(),
+            expected_version: target.version,
+            target_date: target.target_date,
+            code: target.code,
+            candidate_id: target.candidate_id,
+            evidence_id: target.evidence_id,
+            client: 'web',
+            ...payload,
+          }),
+        });
+        const json = await safeJson(res);
+        if (!res.ok || !json?.success) {
+          setErrorMsg(json?.error?.message || `保存失败（HTTP ${res.status}）`);
+          if (json?.error?.code === 'VERSION_CONFLICT') {
+            await loadQueue(target.task_id);
+          }
+          return;
+        }
+        const data = json.data;
+        setLastAction({
+          taskId: data.task.task_id,
+          code: data.task.code,
+          revisionId: data.revision_id,
+        });
+        if (data.auto_followup) {
+          setNotice(`已自动安排复看：${data.task.code}（到期 ${data.auto_followup.due_date}）`);
+        }
+        const nextId = autoAdvance ? data.next_task_id || data.task.task_id : target.task_id;
+        await loadQueue(nextId);
+        if (nextId === target.task_id) {
+          const detRes = await fetch(`${apiBase}/api/pse/v1/reviews/${encodeURIComponent(target.task_id)}`);
+          const detJson = await safeJson(detRes);
+          if (detJson?.success) setDetail(detJson.data as ReviewDetail);
+        }
+      } catch {
+        setErrorMsg('网络错误，保存失败，当前任务未前进');
+      } finally {
+        setSaving(false);
+      }
+    },
+    [apiBase, saving, loadQueue],
+  );
+
+  const handleUndo = useCallback(async () => {
+    if (!lastAction || saving) return;
+    const target = tasks.find((t) => t.task_id === lastAction.taskId);
+    if (!target) {
+      const detRes = await fetch(`${apiBase}/api/pse/v1/reviews/${encodeURIComponent(lastAction.taskId)}`);
+      const detJson = await safeJson(detRes);
+      if (detJson?.success && detJson.data?.task) {
+        await submitAction(detJson.data.task as ReviewTask, { action: 'undo', revision_id: lastAction.revisionId });
+      }
+      return;
+    }
+    await submitAction(target, { action: 'undo', revision_id: lastAction.revisionId });
+  }, [apiBase, lastAction, saving, tasks, submitAction]);
+
+  const handleCopyCode = useCallback(() => {
+    if (!currentTask) return;
+    navigator.clipboard?.writeText(currentTask.code).catch(() => undefined);
+    setNotice(`已复制代码 ${currentTask.code}（可切到通达信手动定位）`);
+  }, [currentTask]);
+
+  // 键盘快捷键（输入框内不触发；图表未就绪不触发评价）
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+        if (e.key === 'Escape') setNoteOpen(null);
+        return;
+      }
+      if (e.key === 'Escape') {
+        setNoteOpen(null);
+        setScheduleOpen(false);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+      if (e.repeat || !currentTask || saving || queueTab === 'report') return;
+      if (e.key.toLowerCase() === 't') {
+        handleCopyCode();
+        return;
+      }
+      if (e.key.toLowerCase() === 'r') {
+        setScheduleOpen((v) => !v);
+        return;
+      }
+      if (e.key.toLowerCase() === 'n') {
+        setNoteDraft(detail?.sample?.note || '');
+        setNoteOpen('current');
+        return;
+      }
+      if (!chartReady) return;
+      const keyMap: Record<string, ReviewGrade> = {
+        '1': 'perfect',
+        '2': 'good',
+        '3': 'near',
+        '4': 'reject',
+      };
+      if (keyMap[e.key]) {
+        e.preventDefault();
+        submitAction(currentTask, { action: 'rate', grade: keyMap[e.key] }, { autoAdvance: true });
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        submitAction(currentTask, { action: 'skip' }, { autoAdvance: true });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [currentTask, detail, chartReady, saving, queueTab, submitAction, handleUndo, handleCopyCode]);
+
+  const chartOption = useMemo(() => {
+    if (!bars || bars.bars.length === 0) return null;
+    const dates = bars.bars.map((b) => b.date);
+    const candles = bars.bars.map((b) => [b.open ?? 0, b.close ?? 0, b.low ?? 0, b.high ?? 0]);
+    return {
+      animation: false,
+      tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
+      grid: [
+        { left: 50, right: 16, top: 24, height: '50%' },
+        { left: 50, right: 16, top: '61%', height: '15%' },
+        { left: 50, right: 16, top: '80%', height: '14%' },
+      ],
+      xAxis: [
+        { type: 'category', data: dates, boundaryGap: true, axisLabel: { show: false } },
+        { type: 'category', gridIndex: 1, data: dates, axisLabel: { show: false } },
+        { type: 'category', gridIndex: 2, data: dates, axisLabel: { fontSize: 10 } },
+      ],
+      yAxis: [
+        { scale: true },
+        { gridIndex: 1, scale: true, splitNumber: 2, axisLabel: { fontSize: 10 } },
+        { gridIndex: 2, scale: true, splitNumber: 2, axisLabel: { fontSize: 10 } },
+      ],
+      dataZoom: [
+        { type: 'inside', xAxisIndex: [0, 1, 2], start: Math.max(0, 100 - (120 / Math.max(dates.length, 1)) * 100), end: 100 },
+      ],
+      series: [
+        {
+          name: bars.code,
+          type: 'candlestick',
+          data: candles,
+          itemStyle: { color: '#ef4444', color0: '#10b981', borderColor: '#ef4444', borderColor0: '#10b981' },
+        },
+        { name: '上轨', type: 'line', data: bars.bars.map((b) => b.boll_upper), showSymbol: false, lineStyle: { width: 1, color: '#f59e0b' } },
+        { name: '中轨', type: 'line', data: bars.bars.map((b) => b.boll_mid), showSymbol: false, lineStyle: { width: 1, color: '#3b82f6' } },
+        { name: '下轨', type: 'line', data: bars.bars.map((b) => b.boll_lower), showSymbol: false, lineStyle: { width: 1, color: '#a855f7' } },
+        { name: 'MACD', type: 'bar', xAxisIndex: 1, yAxisIndex: 1, data: bars.bars.map((b) => b.macd) },
+        { name: 'K', type: 'line', xAxisIndex: 2, yAxisIndex: 2, data: bars.bars.map((b) => b.k), showSymbol: false, lineStyle: { width: 1 } },
+        { name: 'D', type: 'line', xAxisIndex: 2, yAxisIndex: 2, data: bars.bars.map((b) => b.d), showSymbol: false, lineStyle: { width: 1 } },
+        { name: 'J', type: 'line', xAxisIndex: 2, yAxisIndex: 2, data: bars.bars.map((b) => b.j), showSymbol: false, lineStyle: { width: 1 } },
+      ],
+    };
+  }, [bars]);
+
+  const doneCount = stats ? stats.rated + stats.skipped : 0;
+
+  return (
+    <section className="glass-card" style={{ padding: 16, color: '#e2e8f0' }}>
+      {/* 顶部进度与偏好栏 */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <h2 style={{ margin: 0, fontSize: 18, color: '#f8fafc' }}>每日复盘</h2>
+          <span style={{ fontSize: 13, color: '#cbd5e1' }}>
+            行情日: <strong>{tradeDate || '暂无'}</strong>
+            {stale && <span style={{ marginLeft: 6, color: '#fbbf24' }}>（数据滞后）</span>}
+          </span>
+          <span style={{ fontSize: 13 }}>
+            已处理 <strong>{doneCount}/{stats?.total ?? 0}</strong>
+          </span>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12 }}>
+          <button
+            type="button"
+            onClick={() => togglePref('blind')}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 6, border: '1px solid rgba(148,163,184,0.35)', background: prefs.blind ? '#4f46e5' : 'transparent', color: '#f8fafc', cursor: 'pointer' }}
+          >
+            {prefs.blind ? <EyeOff size={13} /> : <Eye size={13} />} 盲评{prefs.blind ? '已开' : '关'}
+          </button>
+          <button
+            type="button"
+            onClick={() => togglePref('auto_near')}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 6, border: '1px solid rgba(148,163,184,0.35)', background: prefs.auto_near ? '#d97706' : 'transparent', color: '#f8fafc', cursor: 'pointer' }}
+          >
+            <CalendarClock size={13} /> 差一点自动复看{prefs.auto_near ? '已开' : '关'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setListCollapsed((v) => !v)}
+            style={{ padding: '4px 10px', borderRadius: 6, border: '1px solid rgba(148,163,184,0.35)', background: 'transparent', color: '#f8fafc', cursor: 'pointer' }}
+          >
+            {listCollapsed ? '展开名单' : '折叠名单'}
+          </button>
+        </div>
+      </div>
+
+      {/* 队列标签 */}
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
+        {([
+          ['all', '全部'],
+          ['new', '新增'],
+          ['followup', '到期复看'],
+          ['backlog', '历史未完成'],
+          ['done', '已处理'],
+          ['report', '统计报告'],
+        ] as [QueueTab, string][]).map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            onClick={() => setQueueTab(k)}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              padding: '5px 12px',
+              borderRadius: 6,
+              border: '1px solid rgba(148,163,184,0.35)',
+              background: queueTab === k ? '#2563eb' : 'transparent',
+              color: '#f8fafc',
+              cursor: 'pointer',
+              fontSize: 13,
+            }}
+          >
+            {k === 'report' && <BarChart3 size={13} />}
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {errorMsg && <div style={{ padding: 10, borderRadius: 6, background: 'rgba(239,68,68,0.2)', color: '#fecaca', marginBottom: 10, fontSize: 13 }}>{errorMsg}</div>}
+      {notice && <div style={{ padding: 8, borderRadius: 6, background: 'rgba(16,185,129,0.18)', color: '#a7f3d0', marginBottom: 10, fontSize: 12 }}>{notice}</div>}
+
+      {/* 报告视图 */}
+      {queueTab === 'report' && (
+        <div style={{ padding: 16, borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid rgba(148,163,184,0.2)' }}>
+          <h3 style={{ margin: '0 0 12px 0', fontSize: 16, color: '#f8fafc' }}>当日统计报告（{stats?.target_date || '暂无'}）</h3>
+          {!stats || stats.total === 0 ? (
+            <div style={{ opacity: 0.75 }}>暂无评价任务数据。</div>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 12 }}>
+              <div style={{ padding: 10, borderRadius: 6, background: 'rgba(30,41,59,0.8)' }}><div>总任务</div><strong style={{ fontSize: 20 }}>{stats.total}</strong></div>
+              <div style={{ padding: 10, borderRadius: 6, background: 'rgba(30,41,59,0.8)' }}><div>完成率（含跳过）</div><strong style={{ fontSize: 20 }}>{fmtPct(stats.completion)}</strong></div>
+              <div style={{ padding: 10, borderRadius: 6, background: 'rgba(30,41,59,0.8)' }}><div>覆盖率（不含跳过）</div><strong style={{ fontSize: 20 }}>{fmtPct(stats.coverage)}</strong></div>
+              <div style={{ padding: 10, borderRadius: 6, background: 'rgba(30,41,59,0.8)' }}><div>认可率</div><strong style={{ fontSize: 20, color: '#34d399' }}>{fmtPct(stats.approval)}</strong></div>
+              <div style={{ padding: 10, borderRadius: 6, background: 'rgba(30,41,59,0.8)' }}><div>完美率</div><strong style={{ fontSize: 20, color: '#60a5fa' }}>{fmtPct(stats.perfect_rate)}</strong></div>
+              <div style={{ padding: 10, borderRadius: 6, background: 'rgba(30,41,59,0.8)' }}><div>完美 / 符合</div><strong>{stats.perfect} / {stats.good}</strong></div>
+              <div style={{ padding: 10, borderRadius: 6, background: 'rgba(30,41,59,0.8)' }}><div>差一点 / 不符合</div><strong>{stats.near} / {stats.reject}</strong></div>
+              <div style={{ padding: 10, borderRadius: 6, background: 'rgba(30,41,59,0.8)' }}><div>跳过 / 待处理</div><strong>{stats.skipped} / {stats.pending}</strong></div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 工作台视图 */}
+      {queueTab !== 'report' && (
+        <div style={{ display: 'flex', gap: 12, alignItems: 'stretch', minHeight: 460 }}>
+          {/* 左侧名单 */}
+          {!listCollapsed && (
+            <aside style={{ width: 220, flexShrink: 0, maxHeight: 540, overflowY: 'auto', borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid rgba(148,163,184,0.2)', padding: 6 }}>
+              {tasks.length === 0 && <div style={{ padding: 12, fontSize: 12, opacity: 0.75 }}>当前队列暂无任务。</div>}
+              {tasks.map((t) => {
+                const active = t.task_id === currentTaskId;
+                return (
+                  <button
+                    key={t.task_id}
+                    type="button"
+                    onClick={() => setCurrentTaskId(t.task_id)}
+                    style={{
+                      width: '100%',
+                      textAlign: 'left',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      padding: '7px 8px',
+                      marginBottom: 4,
+                      borderRadius: 6,
+                      border: active ? '1px solid #3b82f6' : '1px solid transparent',
+                      background: active ? 'rgba(37,99,235,0.25)' : 'transparent',
+                      color: '#f8fafc',
+                      cursor: 'pointer',
+                      fontSize: 12,
+                    }}
+                  >
+                    <span>
+                      <strong style={{ fontFamily: 'monospace' }}>{t.code}</strong>
+                      <div style={{ opacity: 0.75 }}>{t.name || t.target_date}</div>
+                    </span>
+                    <span style={{ textAlign: 'right' }}>
+                      {t.state === 'rated' && t.grade && (
+                        <span style={{ color: GRADE_COLOR[t.grade], fontWeight: 600 }}>{GRADE_LABEL[t.grade]}</span>
+                      )}
+                      {t.state === 'skipped' && <span style={{ opacity: 0.7 }}>跳过</span>}
+                      {t.state === 'pending' && <span style={{ color: '#fbbf24' }}>待看</span>}
+                      {t.sources.includes('followup') && <div style={{ fontSize: 10, color: '#a78bfa' }}>复看</div>}
+                    </span>
+                  </button>
+                );
+              })}
+            </aside>
+          )}
+
+          {/* 右侧主图与控制区 */}
+          <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {!currentTask ? (
+              <div style={{ padding: 40, textAlign: 'center', opacity: 0.8, borderRadius: 8, background: 'rgba(15,23,42,0.4)' }}>
+                {doneCount > 0 && stats && doneCount === stats.total ? (
+                  <div>
+                    <CheckCircle2 size={28} style={{ color: '#10b981', marginBottom: 8 }} />
+                    <div>今日复盘已全部完成，可切到「统计报告」查看结果或回看「已处理」。</div>
+                  </div>
+                ) : (
+                  '暂无待复盘任务（开启 PSE_PUBLICATION_ENABLED 并完成一次日线同步扫描后会自动生成）。'
+                )}
+              </div>
+            ) : (
+              <>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 16, fontFamily: 'monospace', color: '#f8fafc' }}>{currentTask.code}</strong>
+                    <span>{currentTask.name}</span>
+                    {!prefs.blind && currentTask.score !== null && currentTask.score !== undefined && (
+                      <span style={{ fontSize: 12, opacity: 0.8 }}>得分 {currentTask.score.toFixed(2)} · 名次 #{currentTask.rank_all ?? '—'}</span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleCopyCode}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(148,163,184,0.35)', background: 'transparent', color: '#f8fafc', cursor: 'pointer', fontSize: 12 }}
+                    >
+                      <Copy size={12} /> 复制代码 (T)
+                    </button>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {(['daily', 'weekly', 'monthly'] as const).map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() => setPeriod(p)}
+                        style={{ padding: '3px 9px', borderRadius: 4, border: '1px solid rgba(148,163,184,0.35)', background: period === p ? '#2563eb' : 'transparent', color: '#f8fafc', cursor: 'pointer', fontSize: 12 }}
+                      >
+                        {p === 'daily' ? '日' : p === 'weekly' ? '周' : '月'}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setView(view === 'as_of' ? 'after' : 'as_of')}
+                      style={{ padding: '3px 9px', borderRadius: 4, border: '1px solid rgba(245,158,11,0.5)', background: view === 'after' ? '#d97706' : 'transparent', color: '#f8fafc', cursor: 'pointer', fontSize: 12 }}
+                    >
+                      {view === 'as_of' ? '当时视角' : '事后视角'}
+                    </button>
+                  </div>
+                </div>
+
+                {view === 'after' && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '6px 10px', borderRadius: 6, background: 'rgba(217,119,6,0.2)', border: '1px solid rgba(245,158,11,0.5)', fontSize: 12 }}>
+                    <AlertTriangle size={14} /> 当前为事后视角，包含截止日 {bars?.as_of} 之后行情。
+                  </div>
+                )}
+
+                <div style={{ borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid rgba(148,163,184,0.2)', padding: 8, minHeight: 340 }}>
+                  {!chartReady && <div style={{ padding: 24, textAlign: 'center', opacity: 0.75 }}>正在加载 {currentTask.code} 图表…</div>}
+                  {chartReady && chartOption && <ReactECharts option={chartOption} style={{ height: 340, width: '100%' }} notMerge />}
+                </div>
+
+                {/* 底部评价操作栏 */}
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: 10, borderRadius: 8, background: 'rgba(15,23,42,0.6)', border: '1px solid rgba(148,163,184,0.25)' }}>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {([
+                      ['perfect', '1 完美'],
+                      ['good', '2 符合'],
+                      ['near', '3 差一点'],
+                      ['reject', '4 不符合'],
+                    ] as [ReviewGrade, string][]).map(([g, label]) => (
+                      <button
+                        key={g}
+                        type="button"
+                        disabled={!chartReady || saving}
+                        onClick={() => submitAction(currentTask, { action: 'rate', grade: g }, { autoAdvance: true })}
+                        style={{
+                          padding: '6px 14px',
+                          borderRadius: 6,
+                          border: `1px solid ${GRADE_COLOR[g]}`,
+                          background: currentTask.grade === g ? GRADE_COLOR[g] : 'rgba(15,23,42,0.7)',
+                          color: '#f8fafc',
+                          cursor: !chartReady || saving ? 'not-allowed' : 'pointer',
+                          fontWeight: 600,
+                          opacity: !chartReady || saving ? 0.6 : 1,
+                        }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      disabled={!chartReady || saving}
+                      onClick={() => submitAction(currentTask, { action: 'skip' }, { autoAdvance: true })}
+                      style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid rgba(148,163,184,0.45)', background: 'transparent', color: '#f8fafc', cursor: 'pointer' }}
+                    >
+                      空格 跳过
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      onClick={() => setScheduleOpen((v) => !v)}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '6px 10px', borderRadius: 6, border: '1px solid rgba(148,163,184,0.35)', background: 'transparent', color: '#f8fafc', cursor: 'pointer', fontSize: 12 }}
+                    >
+                      <CalendarClock size={13} /> 复看 (R)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNoteDraft(detail?.sample?.note || '');
+                        setNoteOpen('current');
+                      }}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '6px 10px', borderRadius: 6, border: '1px solid rgba(148,163,184,0.35)', background: 'transparent', color: '#f8fafc', cursor: 'pointer', fontSize: 12 }}
+                    >
+                      <MessageSquare size={13} /> 备注 (N)
+                    </button>
+                    {lastAction && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const detRes = await fetch(`${apiBase}/api/pse/v1/reviews/${encodeURIComponent(lastAction.taskId)}`);
+                          const detJson = await safeJson(detRes);
+                          setNoteDraft(detJson?.data?.sample?.note || '');
+                          setNoteOpen('previous');
+                        }}
+                        style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid rgba(148,163,184,0.35)', background: 'transparent', color: '#cbd5e1', cursor: 'pointer', fontSize: 12 }}
+                      >
+                        上一只补注 ({lastAction.code})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={!lastAction || saving}
+                      onClick={handleUndo}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '6px 10px', borderRadius: 6, border: '1px solid rgba(148,163,184,0.35)', background: 'transparent', color: '#f8fafc', cursor: lastAction ? 'pointer' : 'not-allowed', fontSize: 12, opacity: lastAction ? 1 : 0.5 }}
+                    >
+                      <RotateCcw size={13} /> 撤销
+                    </button>
+                  </div>
+                </div>
+
+                {/* 复看安排面板 */}
+                {scheduleOpen && (
+                  <div style={{ padding: 10, borderRadius: 8, background: 'rgba(15,23,42,0.7)', border: '1px solid rgba(148,163,184,0.3)', fontSize: 12, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                    <select
+                      value={scheduleKind}
+                      onChange={(e) => setScheduleKind(e.target.value as 'once' | 'continuous')}
+                      style={{ padding: '4px 8px', borderRadius: 4, background: '#0f172a', color: '#f8fafc', border: '1px solid rgba(148,163,184,0.35)' }}
+                    >
+                      <option value="once">单次复看</option>
+                      <option value="continuous">连续观察</option>
+                    </select>
+                    {([1, 3, 5] as const).map((off) => (
+                      <button
+                        key={off}
+                        type="button"
+                        onClick={() => {
+                          submitAction(currentTask, { action: 'schedule', kind: scheduleKind, offset_sessions: off });
+                          setScheduleOpen(false);
+                        }}
+                        style={{ padding: '4px 10px', borderRadius: 4, border: '1px solid rgba(59,130,246,0.5)', background: 'rgba(37,99,235,0.2)', color: '#f8fafc', cursor: 'pointer' }}
+                      >
+                        +{off} 个交易日
+                      </button>
+                    ))}
+                    {detail && detail.followups.length > 0 && (
+                      <div style={{ width: '100%', marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                        {detail.followups.map((fu) => (
+                          <span key={fu.followup_id} style={{ padding: '2px 8px', borderRadius: 4, background: 'rgba(139,92,246,0.2)', border: '1px solid rgba(139,92,246,0.4)' }}>
+                            {fu.is_auto ? '自动' : '手动'} · {fu.kind === 'once' ? '单次' : '连续'} · {fu.due_date}
+                            <button
+                              type="button"
+                              onClick={() => submitAction(currentTask, { action: 'cancel_schedule', followup_id: fu.followup_id })}
+                              style={{ marginLeft: 6, background: 'transparent', border: 'none', color: '#fca5a5', cursor: 'pointer' }}
+                            >
+                              取消
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 备注编辑框 */}
+                {noteOpen && (
+                  <div style={{ padding: 10, borderRadius: 8, background: 'rgba(15,23,42,0.75)', border: '1px solid rgba(148,163,184,0.35)', fontSize: 12 }}>
+                    <div style={{ marginBottom: 6 }}>
+                      {noteOpen === 'previous' && lastAction
+                        ? `为上一只 ${lastAction.code} 补充备注（不会写入当前股 ${currentTask.code}）`
+                        : `为当前 ${currentTask.code} 添加备注`}
+                    </div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <input
+                        type="text"
+                        value={noteDraft}
+                        onChange={(e) => setNoteDraft(e.target.value)}
+                        placeholder="选填原因/观察要点…"
+                        style={{ flex: 1, padding: '6px 10px', borderRadius: 6, background: '#0f172a', color: '#f8fafc', border: '1px solid rgba(148,163,184,0.35)' }}
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (noteOpen === 'previous' && lastAction) {
+                            const detRes = await fetch(`${apiBase}/api/pse/v1/reviews/${encodeURIComponent(lastAction.taskId)}`);
+                            const detJson = await safeJson(detRes);
+                            if (detJson?.success && detJson.data?.task) {
+                              await submitAction(detJson.data.task as ReviewTask, { action: 'annotate', note: noteDraft });
+                            }
+                          } else {
+                            await submitAction(currentTask, { action: 'annotate', note: noteDraft });
+                          }
+                          setNoteOpen(null);
+                        }}
+                        style={{ padding: '6px 14px', borderRadius: 6, background: '#2563eb', border: 'none', color: '#f8fafc', cursor: 'pointer' }}
+                      >
+                        保存备注
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setNoteOpen(null)}
+                        style={{ padding: '6px 10px', borderRadius: 6, background: 'transparent', border: '1px solid rgba(148,163,184,0.35)', color: '#f8fafc', cursor: 'pointer' }}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

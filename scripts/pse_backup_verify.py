@@ -30,12 +30,28 @@ PSE_M1_TABLES: tuple[str, ...] = (
     "pse_review_tasks",
 )
 
+PSE_M2_TABLES: tuple[str, ...] = (
+    "pse_review_samples",
+    "pse_review_operations",
+    "pse_review_revisions",
+    "pse_review_followups",
+    "pse_review_preferences",
+    "pse_review_tags",
+    "pse_review_sample_tags",
+)
+
+PSE_ALL_TABLES: tuple[str, ...] = PSE_M1_TABLES + PSE_M2_TABLES
+
 JSONB_COLUMNS: dict[str, set[str]] = {
     "pse_scan_runs": {"config", "counts"},
     "pse_scan_pattern_snapshots": {"definition"},
     "pse_market_evidence": {"payload"},
     "pse_scan_matches": {"details"},
     "pse_scan_candidates": {"flags"},
+    "pse_review_samples": {"view_state"},
+    "pse_review_operations": {"response"},
+    "pse_review_revisions": {"before_data", "after_data"},
+    "pse_review_preferences": {"layout"},
 }
 
 
@@ -51,14 +67,15 @@ def _serialize_val(val: Any) -> Any:
     return val
 
 
-def export_pse_m1_bundle(conn) -> dict[str, Any]:
-    """导出全部 PSE M1 表数据及每表摘要。"""
+def export_pse_m1_bundle(conn, *, include_m2: bool = False) -> dict[str, Any]:
+    """导出全部 PSE 表数据及每表摘要（默认兼容 M1，传入 include_m2=True 含评价与复看）。"""
+    tables = PSE_ALL_TABLES if include_m2 else PSE_M1_TABLES
     tables_data: dict[str, list[dict[str, Any]]] = {}
     checksums: dict[str, str] = {}
     counts: dict[str, int] = {}
 
     with conn.cursor() as cur:
-        for table in PSE_M1_TABLES:
+        for table in tables:
             cur.execute(f"SELECT * FROM {table};")
             cols = [desc[0] for desc in cur.description]
             raw_rows = cur.fetchall()
@@ -84,9 +101,10 @@ def export_pse_m1_bundle(conn) -> dict[str, Any]:
 def restore_pse_m1_bundle(conn, bundle: dict[str, Any]) -> dict[str, int]:
     """将导出包恢复到已执行迁移的空测试库中（保留原始 ID 并同步序列）。"""
     tables_data = bundle["tables"]
+    tables = [t for t in PSE_ALL_TABLES if t in tables_data]
     restored: dict[str, int] = {}
     with conn.cursor() as cur:
-        for table in PSE_M1_TABLES:
+        for table in tables:
             rows = tables_data.get(table) or []
             restored[table] = len(rows)
             if not rows:
@@ -135,10 +153,12 @@ def restore_pse_m1_bundle(conn, bundle: dict[str, Any]) -> dict[str, int]:
 
 
 def verify_pse_m1_bundle(conn, expected_bundle: dict[str, Any]) -> dict[str, Any]:
-    """校验目标库中的 PSE M1 数据与预期导出包完全一致。"""
-    actual = export_pse_m1_bundle(conn)
+    """校验目标库中的 PSE 数据与预期导出包完全一致。"""
+    include_m2 = any(t in expected_bundle["tables"] for t in PSE_M2_TABLES)
+    actual = export_pse_m1_bundle(conn, include_m2=include_m2)
+    tables = PSE_ALL_TABLES if include_m2 else PSE_M1_TABLES
     mismatches: list[str] = []
-    for table in PSE_M1_TABLES:
+    for table in tables:
         exp_c = expected_bundle["counts"].get(table, 0)
         act_c = actual["counts"].get(table, 0)
         if exp_c != act_c:

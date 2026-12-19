@@ -331,7 +331,7 @@ export default function PseHistoryTab({ apiBase }: { apiBase: string }) {
     fetch(`${apiBase}/api/pse/v1/runs?${qs.toString()}`)
       .then(async (res) => {
         const text = await res.text();
-        let json: { success?: boolean; data?: { items?: PseRun[] }; error?: { message?: string } } | null = null;
+        let json: { success?: boolean; data?: { items?: PseRun[] }; error?: { message?: string } } | null;
         try {
           json = JSON.parse(text);
         } catch {
