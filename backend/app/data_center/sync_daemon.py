@@ -273,6 +273,25 @@ def run_sync(full=False, max_workers=8, skip_boll_scan=False):
                 from backend.app.boll_pattern.scanner import run_post_sync_boll_scan
                 logger.info("开始同步下游布林编排扫描 window_days=60 ...")
                 boll_summary = run_post_sync_boll_scan(window_days=60)
+                from backend.app.core.config import settings as _settings
+                if _settings.PSE_PUBLICATION_ENABLED:
+                    from backend.app.core import db as _db
+                    from backend.app.core.timeutil import today_beijing as _today_bj
+                    from backend.app.pse.runner import run_post_sync_pse_scan
+                    _event_id = str(_today_bj().isoformat())
+                    try:
+                        with _db.db_cursor(dict_cursor=True) as (_c, _cur):
+                            _cur.execute("SELECT MAX(date) AS d FROM daily_bars;")
+                            _r = _cur.fetchone()
+                            if _r and _r.get("d"):
+                                _event_id = str(_r["d"])
+                    except Exception:
+                        pass
+                    run_post_sync_pse_scan(
+                        sync_event_id=f"daily_sync:{_event_id}",
+                        origin="daemon",
+                        window_days=60,
+                    )
             except Exception as boll_ex:
                 logger.error(f"同步下游布林编排扫描异常（不影响同步成功）: {boll_ex}")
 

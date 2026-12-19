@@ -111,6 +111,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+from backend.app.pse.router import router as pse_v1_router
+
+app.include_router(pse_v1_router)
+
 # -------------------------------------------------------------------------
 # 0. 常用 Pydantic 数据模式
 # -------------------------------------------------------------------------
@@ -633,6 +637,23 @@ def _trigger_post_sync_boll_scan(window_days: int = 60) -> None:
         from backend.app.boll_pattern.scanner import run_post_sync_boll_scan
         logger.info("同步成功，启动下游布林编排扫描 window_days=%s", window_days)
         run_post_sync_boll_scan(window_days=window_days)
+        if settings.PSE_PUBLICATION_ENABLED:
+            from backend.app.core.timeutil import today_beijing
+            from backend.app.pse.runner import run_post_sync_pse_scan
+            sync_event_id = str(today_beijing().isoformat())
+            try:
+                with db.db_cursor(dict_cursor=True) as (_conn, cur):
+                    cur.execute("SELECT MAX(date) AS d FROM daily_bars;")
+                    r = cur.fetchone()
+                    if r and r.get("d"):
+                        sync_event_id = str(r["d"])
+            except Exception:
+                pass
+            run_post_sync_pse_scan(
+                sync_event_id=f"daily_sync:{sync_event_id}",
+                origin="web_sync",
+                window_days=window_days,
+            )
     except Exception as ex:
         logger.error("同步下游布林编排扫描异常: %s", ex)
     finally:

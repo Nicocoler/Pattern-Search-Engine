@@ -21,10 +21,12 @@ import {
   ChevronUp,
   GripVertical,
   Ruler,
+  History,
   X
 } from 'lucide-react';
 import './App.css';
 import { DatePickerField } from './components/DatePickerField';
+import PseHistoryTab from './components/PseHistoryTab';
 
 // -----------------------------------------------------------------------------
 // 1. 类型定义 (TypeScript Interface)
@@ -976,7 +978,7 @@ export default function App() {
   const apiBase =
     (import.meta.env.VITE_API_BASE as string | undefined) ??
     (import.meta.env.DEV ? 'http://localhost:8000' : '');
-  const [activeTab, setActiveTab] = useState<'settings' | 'boll_pattern' | 'stock_view'>('boll_pattern');
+  const [activeTab, setActiveTab] = useState<'settings' | 'boll_pattern' | 'stock_view' | 'pse_history'>('boll_pattern');
   const [toast, setToast] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncingToday, setSyncingToday] = useState(false);
@@ -3500,6 +3502,12 @@ export default function App() {
           <Search size={16} /> 个股走势
         </button>
         <button
+          className={`tab-btn ${activeTab === 'pse_history' ? 'active' : ''}`}
+          onClick={() => setActiveTab('pse_history')}
+        >
+          <History size={16} /> 扫描历史
+        </button>
+        <button
           className={`tab-btn ${activeTab === 'settings' ? 'active' : ''}`}
           onClick={() => setActiveTab('settings')}
         >
@@ -5124,6 +5132,9 @@ export default function App() {
 
           {/* ==================== 3. 系统设置与数据仓库管护 Tab ==================== */}
           {activeTab === 'settings' && renderSettingsTab()}
+
+          {/* ==================== 4. PSE 扫描历史 Tab (M1-10 / M1-11) ==================== */}
+          {activeTab === 'pse_history' && <PseHistoryTab apiBase={apiBase} />}
 
         </section>
       </main>

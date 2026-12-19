@@ -60,4 +60,7 @@ class Settings:
     # 除权检测阈值（集中管理，避免散落魔法数字）
     DIRTY_FACTOR_PRICE_DIFF: float = 0.015   # 前复权收盘价自交叉比对差分阈值，超过视为发生除权
 
+    # PSE 选股进化系统：正式发布开关（默认关闭；测试环境或确认启用后再打开）
+    PSE_PUBLICATION_ENABLED: bool = os.getenv("PSE_PUBLICATION_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+
 settings = Settings()
