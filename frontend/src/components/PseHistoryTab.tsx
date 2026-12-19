@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import ReactECharts from 'echarts-for-react';
-import { RefreshCw, ChevronDown, ChevronRight, AlertTriangle, Clock } from 'lucide-react';
+import { RefreshCw, ChevronDown, ChevronRight, AlertTriangle, Clock, Play } from 'lucide-react';
+import KlineBollSubpaneChart, { type KlineSubpaneBar } from './KlineBollSubpaneChart';
 
 type PseRunCounts = {
   pool?: number;
@@ -65,24 +65,6 @@ type PseCandidateDetail = PseCandidateItem & {
   matches: PseMatchDetail[];
 };
 
-type PseReplayBar = {
-  date: string;
-  open: number | null;
-  high: number | null;
-  low: number | null;
-  close: number | null;
-  volume: number;
-  boll_mid: number | null;
-  boll_upper: number | null;
-  boll_lower: number | null;
-  dif: number | null;
-  dea: number | null;
-  macd: number | null;
-  k: number | null;
-  d: number | null;
-  j: number | null;
-};
-
 type PseReplayResp = {
   evidence_id: string;
   code: string;
@@ -92,7 +74,7 @@ type PseReplayResp = {
   view: 'as_of' | 'after';
   available_from: string;
   cutoff: string | null;
-  bars: PseReplayBar[];
+  bars: KlineSubpaneBar[];
 };
 
 type QueueGroup = 'all' | 'new' | 'initial' | 'gap';
@@ -119,11 +101,13 @@ const RUN_STATUS_LABEL: Record<string, string> = {
 function ReplayChartPanel({
   apiBase,
   evidenceId,
-  code,
+  highlightStart,
+  highlightEnd,
 }: {
   apiBase: string;
   evidenceId: string;
-  code: string;
+  highlightStart?: string;
+  highlightEnd?: string;
 }) {
   const [period, setPeriod] = useState<'daily' | 'weekly' | 'monthly'>('daily');
   const [view, setView] = useState<'as_of' | 'after'>('as_of');
@@ -161,62 +145,6 @@ function ReplayChartPanel({
       cancelled = true;
     };
   }, [apiBase, evidenceId, period, view]);
-
-  const chartOption = useMemo(() => {
-    if (!data || data.bars.length === 0) return null;
-    const dates = data.bars.map((b) => b.date);
-    const candles = data.bars.map((b) => [b.open ?? 0, b.close ?? 0, b.low ?? 0, b.high ?? 0]);
-    const upper = data.bars.map((b) => b.boll_upper);
-    const mid = data.bars.map((b) => b.boll_mid);
-    const lower = data.bars.map((b) => b.boll_lower);
-    const macd = data.bars.map((b) => b.macd);
-    const kLine = data.bars.map((b) => b.k);
-    const dLine = data.bars.map((b) => b.d);
-    const jLine = data.bars.map((b) => b.j);
-
-    return {
-      animation: false,
-      tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
-      grid: [
-        { left: 50, right: 16, top: 28, height: '48%' },
-        { left: 50, right: 16, top: '60%', height: '16%' },
-        { left: 50, right: 16, top: '80%', height: '14%' },
-      ],
-      xAxis: [
-        { type: 'category', data: dates, boundaryGap: true, axisLabel: { show: false } },
-        { type: 'category', gridIndex: 1, data: dates, axisLabel: { show: false } },
-        { type: 'category', gridIndex: 2, data: dates, axisLabel: { fontSize: 10 } },
-      ],
-      yAxis: [
-        { scale: true, splitArea: { show: false } },
-        { gridIndex: 1, scale: true, splitNumber: 2, axisLabel: { fontSize: 10 } },
-        { gridIndex: 2, scale: true, splitNumber: 2, axisLabel: { fontSize: 10 } },
-      ],
-      dataZoom: [
-        { type: 'inside', xAxisIndex: [0, 1, 2], start: Math.max(0, 100 - (120 / Math.max(dates.length, 1)) * 100), end: 100 },
-      ],
-      series: [
-        {
-          name: code,
-          type: 'candlestick',
-          data: candles,
-          itemStyle: {
-            color: '#ef4444',
-            color0: '#10b981',
-            borderColor: '#ef4444',
-            borderColor0: '#10b981',
-          },
-        },
-        { name: 'BOLL上轨', type: 'line', data: upper, smooth: false, showSymbol: false, lineStyle: { width: 1, color: '#f59e0b' } },
-        { name: 'BOLL中轨', type: 'line', data: mid, smooth: false, showSymbol: false, lineStyle: { width: 1, color: '#3b82f6' } },
-        { name: 'BOLL下轨', type: 'line', data: lower, smooth: false, showSymbol: false, lineStyle: { width: 1, color: '#a855f7' } },
-        { name: 'MACD', type: 'bar', xAxisIndex: 1, yAxisIndex: 1, data: macd },
-        { name: 'K', type: 'line', xAxisIndex: 2, yAxisIndex: 2, data: kLine, showSymbol: false, lineStyle: { width: 1 } },
-        { name: 'D', type: 'line', xAxisIndex: 2, yAxisIndex: 2, data: dLine, showSymbol: false, lineStyle: { width: 1 } },
-        { name: 'J', type: 'line', xAxisIndex: 2, yAxisIndex: 2, data: jLine, showSymbol: false, lineStyle: { width: 1 } },
-      ],
-    };
-  }, [data, code]);
 
   return (
     <div style={{ marginTop: 12, padding: 12, borderRadius: 8, background: 'rgba(15, 23, 42, 0.55)', border: '1px solid rgba(148, 163, 184, 0.25)' }}>
@@ -293,8 +221,14 @@ function ReplayChartPanel({
 
       {loading && <div style={{ padding: 16, fontSize: 13, opacity: 0.8 }}>正在加载 K 线与指标…</div>}
       {error && <div style={{ padding: 12, color: '#fca5a5', fontSize: 13 }}>{error}</div>}
-      {!loading && !error && chartOption && (
-        <ReactECharts option={chartOption} style={{ height: 320, width: '100%' }} notMerge />
+      {!loading && !error && data && data.bars.length > 0 && (
+        <KlineBollSubpaneChart
+          bars={data.bars}
+          period={period}
+          height={520}
+          highlightStart={highlightStart}
+          highlightEnd={highlightEnd}
+        />
       )}
       {!loading && !error && data && data.bars.length === 0 && (
         <div style={{ padding: 12, fontSize: 13, opacity: 0.75 }}>暂无可重放行情数据。</div>
@@ -317,11 +251,29 @@ export default function PseHistoryTab({ apiBase }: { apiBase: string }) {
   const [localFilter, setLocalFilter] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [detailCache, setDetailCache] = useState<Record<string, PseCandidateDetail>>({});
+  const [triggering, setTriggering] = useState(false);
+  const [triggerNotice, setTriggerNotice] = useState<string | null>(null);
 
   const selectedRun = useMemo(
     () => runs.find((r) => r.run_id === selectedRunId) || null,
     [runs, selectedRunId],
   );
+
+  const hasActiveRun = useMemo(
+    () => runs.some((r) => r.status === 'queued' || r.status === 'running' || r.status === 'ready'),
+    [runs],
+  );
+
+  const makeUuid = () => {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (ch) => {
+      const r = (Math.random() * 16) | 0;
+      const v = ch === 'x' ? r : (r & 0x3) | 0x8;
+      return v.toString(16);
+    });
+  };
 
   const loadRuns = useCallback(() => {
     setRunsLoading(true);
@@ -363,6 +315,54 @@ export default function PseHistoryTab({ apiBase }: { apiBase: string }) {
       cancelled = true;
     };
   }, [loadRuns]);
+
+  useEffect(() => {
+    if (!hasActiveRun) return;
+    const timer = window.setInterval(() => {
+      loadRuns();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveRun, loadRuns]);
+
+  const handleTriggerFormalScan = async () => {
+    if (triggering) return;
+    setTriggering(true);
+    setRunsError(null);
+    setTriggerNotice(null);
+    try {
+      const payload: Record<string, unknown> = {
+        op_id: makeUuid(),
+        purpose: 'formal',
+        period: 'daily',
+        window_bars: 60,
+      };
+      if (dateFilter.trim()) payload.trade_date = dateFilter.trim();
+      const res = await fetch(`${apiBase}/api/pse/v1/runs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const text = await res.text();
+      let json: { success?: boolean; data?: { run_id?: string; status?: string }; error?: { message?: string } } | null;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = null;
+      }
+      if (!res.ok || !json?.success) {
+        setRunsError(json?.error?.message || `触发正式扫描失败（HTTP ${res.status}）`);
+        return;
+      }
+      const rid = json.data?.run_id;
+      setTriggerNotice(`已受理正式扫描批次 #${rid || ''}（${json.data?.status || 'queued'}），全市场扫描约需数分钟，页面将自动刷新进度。`);
+      if (rid) setSelectedRunId(rid);
+      loadRuns();
+    } catch {
+      setRunsError('网络错误，无法触发正式扫描');
+    } finally {
+      setTriggering(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -461,6 +461,25 @@ export default function PseHistoryTab({ apiBase }: { apiBase: string }) {
           )}
           <button
             type="button"
+            onClick={handleTriggerFormalScan}
+            disabled={triggering || hasActiveRun}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '5px 12px',
+              borderRadius: 6,
+              border: '1px solid rgba(16,185,129,0.55)',
+              background: triggering || hasActiveRun ? 'rgba(16,185,129,0.12)' : 'rgba(5,150,105,0.35)',
+              color: '#f8fafc',
+              cursor: triggering || hasActiveRun ? 'not-allowed' : 'pointer',
+              opacity: triggering || hasActiveRun ? 0.7 : 1,
+            }}
+          >
+            <Play size={14} /> {hasActiveRun ? '扫描进行中…' : triggering ? '触发中…' : '触发正式扫描'}
+          </button>
+          <button
+            type="button"
             onClick={loadRuns}
             disabled={runsLoading}
             style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '5px 12px', borderRadius: 6, border: '1px solid rgba(148,163,184,0.35)', background: 'rgba(37,99,235,0.25)', color: '#f8fafc', cursor: 'pointer' }}
@@ -470,6 +489,11 @@ export default function PseHistoryTab({ apiBase }: { apiBase: string }) {
         </div>
       </div>
 
+      {triggerNotice && (
+        <div style={{ padding: 10, borderRadius: 8, background: 'rgba(16,185,129,0.16)', border: '1px solid rgba(16,185,129,0.35)', color: '#a7f3d0', marginBottom: 12, fontSize: 13 }}>
+          {triggerNotice}
+        </div>
+      )}
       {runsError && <div style={{ padding: 12, borderRadius: 8, background: 'rgba(239,68,68,0.18)', color: '#fca5a5', marginBottom: 12 }}>{runsError}</div>}
 
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, marginBottom: 16 }}>
@@ -548,11 +572,33 @@ export default function PseHistoryTab({ apiBase }: { apiBase: string }) {
         </div>
       )}
 
-      {selectedRun && selectedRun.purpose === 'formal' && ['queued', 'running', 'ready'].includes(selectedRun.status) && (
-        <div style={{ padding: 20, borderRadius: 8, background: 'rgba(59,130,246,0.12)', border: '1px solid rgba(59,130,246,0.35)' }}>
-          本批次尚未正式发布（{RUN_STATUS_LABEL[selectedRun.status]}），暂不展示候选名单。
-        </div>
-      )}
+      {selectedRun && selectedRun.purpose === 'formal' && ['queued', 'running', 'ready'].includes(selectedRun.status) && (() => {
+        const pool = selectedRun.counts?.pool ?? 0;
+        const done = (selectedRun.counts?.ok ?? 0) + (selectedRun.counts?.skipped ?? 0) + (selectedRun.counts?.errors ?? 0);
+        const pct = pool > 0 ? Math.min(100, Math.round((done / pool) * 1000) / 10) : 0;
+        return (
+          <div style={{ padding: 20, borderRadius: 8, background: 'rgba(59,130,246,0.12)', border: '1px solid rgba(59,130,246,0.35)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: pool > 0 ? 10 : 0, fontSize: 13 }}>
+              <span>本批次尚未正式发布（{RUN_STATUS_LABEL[selectedRun.status]}），暂不展示候选名单。</span>
+              {pool > 0 && (
+                <strong>已处理 {done} / {pool}（{pct.toFixed(1)}%）</strong>
+              )}
+            </div>
+            {pool > 0 && (
+              <div style={{ height: 8, borderRadius: 999, background: 'rgba(15,23,42,0.7)', overflow: 'hidden' }}>
+                <div
+                  style={{
+                    height: '100%',
+                    width: `${pct}%`,
+                    background: 'linear-gradient(90deg, #3b82f6, #10b981)',
+                    transition: 'width 0.3s ease',
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {candsError && <div style={{ padding: 12, color: '#fca5a5' }}>{candsError}</div>}
       {candsLoading && <div style={{ padding: 16, opacity: 0.8 }}>正在加载候选名单…</div>}
@@ -648,7 +694,8 @@ export default function PseHistoryTab({ apiBase }: { apiBase: string }) {
                               <ReplayChartPanel
                                 apiBase={apiBase}
                                 evidenceId={detail.evidence_id}
-                                code={detail.code}
+                                highlightStart={detail.matches.find((x) => x.is_best)?.start_date}
+                                highlightEnd={detail.matches.find((x) => x.is_best)?.end_date}
                               />
                             </div>
                           )}

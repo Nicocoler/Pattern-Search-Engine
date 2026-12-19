@@ -139,7 +139,7 @@ def build_replay_bars(
         agg["pct_b"] = calc_pct_b(agg["close"], agg["boll_lower"], agg["boll_upper"])
     else:
         agg["pct_b"] = None
-    apply_chart_subpanes(agg)
+    agg = apply_chart_subpanes(agg)
 
     if req_from is not None:
         agg = agg[agg["date"] >= req_from].reset_index(drop=True)

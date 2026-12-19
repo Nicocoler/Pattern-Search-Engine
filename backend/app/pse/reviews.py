@@ -49,6 +49,13 @@ def _format_task_item(row: dict[str, Any]) -> dict[str, Any]:
         "rank_all": int(row["rank_all"]) if row.get("rank_all") is not None else None,
         "rank_new": int(row["rank_new"]) if row.get("rank_new") is not None else None,
         "candidate_status": row.get("candidate_status"),
+        "best_pattern_key": row.get("best_pattern_key"),
+        "best_pattern_name": row.get("best_pattern_name"),
+        "match_start_date": isoformat_beijing(row.get("match_start_date")),
+        "match_end_date": isoformat_beijing(row.get("match_end_date")),
+        "pattern_keys": list((row.get("candidate_flags") or {}).get("pattern_keys") or [])
+        if row.get("candidate_flags")
+        else ([row["best_pattern_key"]] if row.get("best_pattern_key") else []),
     }
 
 
@@ -231,6 +238,7 @@ def list_reviews(
     target_date: date | str | None = None,
     state: str | None = None,
     source: str | None = None,
+    pattern_key: str | None = None,
     group: str = "today",
     limit: int = 50,
     offset: int = 0,
@@ -288,9 +296,45 @@ def list_reviews(
                 conds.append("%s = ANY(t.sources)")
                 params.append(str(source).strip().lower())
 
+            # 计算未按 pattern_key 过滤前的规则分组统计（供左侧分类筛选）
+            base_where_sql = " AND ".join(conds)
+            cur.execute(
+                f"""
+                SELECT bs.pattern_key, bs.name AS pattern_name, COUNT(*) AS cnt
+                FROM pse_review_tasks t
+                LEFT JOIN pse_scan_candidates c ON c.id = t.candidate_id
+                LEFT JOIN pse_scan_matches bm ON bm.id = c.best_match_id
+                LEFT JOIN pse_scan_pattern_snapshots bs ON bs.id = bm.pattern_snapshot_id
+                WHERE {base_where_sql} AND bs.pattern_key IS NOT NULL
+                GROUP BY bs.pattern_key, bs.name
+                ORDER BY cnt DESC, bs.pattern_key ASC;
+                """,
+                tuple(params),
+            )
+            pattern_groups = [
+                {
+                    "pattern_key": str(pg["pattern_key"]),
+                    "pattern_name": str(pg["pattern_name"]),
+                    "count": int(pg["cnt"]),
+                }
+                for pg in cur.fetchall()
+            ]
+
+            if pattern_key is not None and str(pattern_key).strip():
+                pk = str(pattern_key).strip()
+                conds.append("bs.pattern_key = %s")
+                params.append(pk)
+
             where_sql = " AND ".join(conds)
             cur.execute(
-                f"SELECT COUNT(*) AS total FROM pse_review_tasks t WHERE {where_sql};",
+                f"""
+                SELECT COUNT(*) AS total
+                FROM pse_review_tasks t
+                LEFT JOIN pse_scan_candidates c ON c.id = t.candidate_id
+                LEFT JOIN pse_scan_matches bm ON bm.id = c.best_match_id
+                LEFT JOIN pse_scan_pattern_snapshots bs ON bs.id = bm.pattern_snapshot_id
+                WHERE {where_sql};
+                """,
                 tuple(params),
             )
             total = int(cur.fetchone()["total"])
@@ -304,10 +348,17 @@ def list_reviews(
                        c.rank_all,
                        c.rank_new,
                        c.status AS candidate_status,
+                       c.flags AS candidate_flags,
+                       bs.pattern_key AS best_pattern_key,
+                       bs.name AS best_pattern_name,
+                       bm.start_date AS match_start_date,
+                       bm.end_date AS match_end_date,
                        COALESCE(st.name, '') AS name
                 FROM pse_review_tasks t
                 LEFT JOIN pse_review_samples s ON s.task_id = t.id AND s.state = 'active'
                 LEFT JOIN pse_scan_candidates c ON c.id = t.candidate_id
+                LEFT JOIN pse_scan_matches bm ON bm.id = c.best_match_id
+                LEFT JOIN pse_scan_pattern_snapshots bs ON bs.id = bm.pattern_snapshot_id
                 LEFT JOIN stocks st ON st.code = t.code
                 WHERE {where_sql}
                 ORDER BY
@@ -346,6 +397,7 @@ def list_reviews(
             "resume_task_id": resume_id,
             "stale": stale,
             "counts": counts,
+            "pattern_groups": pattern_groups,
             "items": [_format_task_item(dict(r)) for r in rows],
             "total": total,
             "limit": int(limit),
@@ -369,10 +421,17 @@ def get_review_detail(task_id: int, *, owner: str = DEFAULT_OWNER) -> dict[str, 
                    c.rank_all,
                    c.rank_new,
                    c.status AS candidate_status,
+                   c.flags AS candidate_flags,
+                   bs.pattern_key AS best_pattern_key,
+                   bs.name AS best_pattern_name,
+                   bm.start_date AS match_start_date,
+                   bm.end_date AS match_end_date,
                    COALESCE(st.name, '') AS name
             FROM pse_review_tasks t
             LEFT JOIN pse_review_samples s ON s.task_id = t.id
             LEFT JOIN pse_scan_candidates c ON c.id = t.candidate_id
+            LEFT JOIN pse_scan_matches bm ON bm.id = c.best_match_id
+            LEFT JOIN pse_scan_pattern_snapshots bs ON bs.id = bm.pattern_snapshot_id
             LEFT JOIN stocks st ON st.code = t.code
             WHERE t.id = %s AND t.owner = %s;
             """,

@@ -594,10 +594,19 @@ def fetch_favorite_codes(api_base: str, cfg: dict, ssl_verify: bool) -> list[str
     return codes
 
 
+def fetch_pse_review_block_codes(api_base: str, kind: str, ssl_verify: bool) -> list[str]:
+    """从 PSE /api/pse/v1/desktop/blocks/preview 拉取 PSE新增 / PSE待看 代码列表。"""
+    url = f"{api_base}/api/pse/v1/desktop/blocks/preview?{urlencode({'kind': kind})}"
+    data = http_get_json(url, ssl_verify=ssl_verify)
+    if not data.get("success"):
+        raise RuntimeError((data.get("error") or {}).get("message") or f"拉取复盘板块({kind})失败")
+    return [str(c).strip() for c in ((data.get("data") or {}).get("codes") or []) if str(c).strip()]
+
+
 def manual_sync(cfg: dict, which: str = "both") -> str:
     """
-    手动同步：直接从服务器拉「命中列表 / 收藏夹」，写入对应板块。
-    which: both | matches | favorites。返回一行结果摘要（供托盘气泡/弹窗）。
+    手动同步：直接从服务器拉「命中列表 / 收藏夹 / 复盘板块」，写入对应板块。
+    which: both | matches | favorites | review。返回一行结果摘要（供托盘气泡/弹窗）。
     """
     global _SYNCING
     with _SYNC_LOCK:
@@ -632,6 +641,19 @@ def manual_sync(cfg: dict, which: str = "both") -> str:
                 lambda: fetch_favorite_codes(api_base, cfg, ssl_verify),
                 str(cfg.get("fav_block_name") or "PSE收藏"),
                 str(cfg.get("fav_block_abbr") or "PSEFAV").upper(),
+            ))
+        if which == "review":
+            tasks.append((
+                "复盘新增(PSE新增)",
+                lambda: fetch_pse_review_block_codes(api_base, "new", ssl_verify),
+                "PSE新增",
+                "PSEN",
+            ))
+            tasks.append((
+                "复盘待看(PSE待看)",
+                lambda: fetch_pse_review_block_codes(api_base, "pending", ssl_verify),
+                "PSE待看",
+                "PSEP",
             ))
 
         ok_count = 0
@@ -1047,7 +1069,12 @@ def run_gui(cfg: dict) -> int:
         if state["busy"]:
             return
         set_busy(True)
-        label = {"both": "日线+周线+收藏", "matches": "命中列表(分周期)", "favorites": "收藏夹"}.get(which, which)
+        label = {
+            "both": "日线+周线+收藏",
+            "matches": "命中列表(分周期)",
+            "favorites": "收藏夹",
+            "review": "复盘板块(PSE新增/PSE待看)",
+        }.get(which, which)
         append_status(f"开始同步：{label}")
 
         def worker():
@@ -1124,6 +1151,33 @@ def run_gui(cfg: dict) -> int:
         except Exception:
             _quit()
 
+    def open_review_mini_window() -> None:
+        win = state.get("review_win")
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    return
+            except Exception:
+                pass
+        try:
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            from pse_mini_window import PseMiniWindow
+
+            top = tk.Toplevel(root)
+            PseMiniWindow(
+                top,
+                api_base=str(cfg_ref["cfg"].get("api_base") or "http://127.0.0.1:8000"),
+                on_sync_review_blocks=lambda: run_manual("review"),
+            )
+            state["review_win"] = top
+            append_status("已打开 PSE 复盘小窗（置顶）")
+        except Exception as ex:
+            append_status(f"打开复盘小窗失败: {ex}")
+
     def minimize_to_tray() -> None:
         try:
             import pystray
@@ -1146,12 +1200,17 @@ def run_gui(cfg: dict) -> int:
         def on_sync_favorites(icon, item):  # noqa: ARG001
             root.after(0, lambda: run_manual("favorites"))
 
+        def on_sync_review(icon, item):  # noqa: ARG001
+            root.after(0, lambda: run_manual("review"))
+
         icon = pystray.Icon(
             "tdx_bridge",
             make_tray_image(),
             "通达信同步助手",
             menu=pystray.Menu(
                 Item("显示操作窗口", show_window, default=True),
+                Item("打开复盘小窗", lambda _i, _t: root.after(0, open_review_mini_window)),
+                Item("同步复盘板块(PSE新增/待看)", on_sync_review),
                 Item("同步全部", on_sync_both),
                 Item("仅同步命中(分板块)", on_sync_matches),
                 Item("仅同步收藏夹", on_sync_favorites),
@@ -1185,10 +1244,11 @@ def run_gui(cfg: dict) -> int:
     primary = mk_btn(sync_row, "同步全部", lambda: run_manual("both"), primary=True, wide=True)
     primary.pack(side="left")
     sync_buttons.append(primary)
-    for text, which in (("仅命中(分板块)", "matches"), ("仅收藏夹", "favorites")):
+    for text, which in (("仅命中(分板块)", "matches"), ("仅收藏夹", "favorites"), ("同步复盘板块", "review")):
         b = mk_btn(sync_row, text, lambda w=which: run_manual(w))
         b.pack(side="left", padx=(8, 0))
         sync_buttons.append(b)
+    mk_btn(tool_row, "复盘小窗", open_review_mini_window, primary=True).pack(side="left", padx=(8, 0))
 
     mk_btn(foot, "最小化到托盘", minimize_to_tray).pack(side="left")
     tk.Label(foot, text="关窗即退出", font=font_small, fg=C["muted"], bg=C["surface"]).pack(side="left", padx=(12, 0))

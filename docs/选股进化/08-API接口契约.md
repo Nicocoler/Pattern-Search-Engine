@@ -40,7 +40,7 @@
 
 | 方法与相对路径 | 字段 | 结果 |
 |---|---|---|
-| GET /reviews | target_date、state、source 可选，group=today/backlog/all | 列表加 trade_date、resume_task_id、counts、stale。任务项见下例 |
+| GET /reviews | target_date、state、source、pattern_key 可选，group=today/backlog/all | 列表加 trade_date、resume_task_id、counts、pattern_groups、stale。任务项见下例（非盲评含 best_pattern_key/name、match_start/end_date、pattern_keys） |
 | GET /reviews/{id} | 无 | 当前任务与 sample、followups、最近修订 |
 | POST /reviews/{id}/actions | 公共写字段见下例，附 action 对应载荷 | task、sample_id、revision_id、next_task_id、counts。末尾 next_task_id=null |
 | GET /reviews/{id}/history | 按 id 倒序分页 | 修改前后、时间、客户端、撤销关联 |

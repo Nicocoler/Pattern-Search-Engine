@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import ReactECharts from 'echarts-for-react';
 import {
   CheckCircle2,
   Copy,
@@ -10,7 +9,9 @@ import {
   BarChart3,
   AlertTriangle,
   MessageSquare,
+  HelpCircle,
 } from 'lucide-react';
+import KlineBollSubpaneChart, { type KlineSubpaneBar } from './KlineBollSubpaneChart';
 
 type ReviewGrade = 'perfect' | 'good' | 'near' | 'reject';
 type ReviewState = 'pending' | 'rated' | 'skipped' | 'withdrawn';
@@ -34,6 +35,17 @@ type ReviewTask = {
   rank_all?: number | null;
   rank_new?: number | null;
   candidate_status?: string | null;
+  best_pattern_key?: string | null;
+  best_pattern_name?: string | null;
+  match_start_date?: string | null;
+  match_end_date?: string | null;
+  pattern_keys?: string[];
+};
+
+type PatternGroup = {
+  pattern_key: string;
+  pattern_name: string;
+  count: number;
 };
 
 type ReviewFollowup = {
@@ -78,22 +90,6 @@ type Preferences = {
   version: number;
 };
 
-type ReplayBar = {
-  date: string;
-  open: number | null;
-  high: number | null;
-  low: number | null;
-  close: number | null;
-  volume: number;
-  boll_mid: number | null;
-  boll_upper: number | null;
-  boll_lower: number | null;
-  macd: number | null;
-  k: number | null;
-  d: number | null;
-  j: number | null;
-};
-
 type ReplayData = {
   evidence_id: string;
   code: string;
@@ -102,7 +98,7 @@ type ReplayData = {
   period: string;
   view: 'as_of' | 'after';
   cutoff: string | null;
-  bars: ReplayBar[];
+  bars: KlineSubpaneBar[];
 };
 
 const GRADE_LABEL: Record<ReviewGrade, string> = {
@@ -166,6 +162,8 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
   const [noteDraft, setNoteDraft] = useState('');
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [scheduleKind, setScheduleKind] = useState<'once' | 'continuous'>('once');
+  const [patternGroups, setPatternGroups] = useState<PatternGroup[]>([]);
+  const [patternFilter, setPatternFilter] = useState<string>('');
   const chartReqRef = useRef(0);
 
   const currentTask = useMemo(
@@ -199,6 +197,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
       const groupParam = queueTab === 'backlog' ? 'backlog' : 'today';
       const qs = new URLSearchParams({ group: groupParam, limit: '200', offset: '0' });
       if (queueTab === 'followup') qs.set('source', 'followup');
+      if (patternFilter) qs.set('pattern_key', patternFilter);
       const res = await fetch(`${apiBase}/api/pse/v1/reviews?${qs.toString()}`);
       const json = await safeJson(res);
       if (!res.ok || !json?.success) {
@@ -210,6 +209,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
       const data = json.data;
       setTradeDate(data.trade_date || null);
       setStale(Boolean(data.stale));
+      setPatternGroups(Array.isArray(data.pattern_groups) ? (data.pattern_groups as PatternGroup[]) : []);
       const allItems: ReviewTask[] = data.items || [];
       let filtered = allItems;
       if (queueTab === 'new') {
@@ -228,7 +228,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
       });
       await loadStats(data.trade_date || null);
     },
-    [apiBase, queueTab, loadStats],
+    [apiBase, queueTab, patternFilter, loadStats],
   );
 
   useEffect(() => {
@@ -433,49 +433,6 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [currentTask, detail, chartReady, saving, queueTab, submitAction, handleUndo, handleCopyCode]);
 
-  const chartOption = useMemo(() => {
-    if (!bars || bars.bars.length === 0) return null;
-    const dates = bars.bars.map((b) => b.date);
-    const candles = bars.bars.map((b) => [b.open ?? 0, b.close ?? 0, b.low ?? 0, b.high ?? 0]);
-    return {
-      animation: false,
-      tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
-      grid: [
-        { left: 50, right: 16, top: 24, height: '50%' },
-        { left: 50, right: 16, top: '61%', height: '15%' },
-        { left: 50, right: 16, top: '80%', height: '14%' },
-      ],
-      xAxis: [
-        { type: 'category', data: dates, boundaryGap: true, axisLabel: { show: false } },
-        { type: 'category', gridIndex: 1, data: dates, axisLabel: { show: false } },
-        { type: 'category', gridIndex: 2, data: dates, axisLabel: { fontSize: 10 } },
-      ],
-      yAxis: [
-        { scale: true },
-        { gridIndex: 1, scale: true, splitNumber: 2, axisLabel: { fontSize: 10 } },
-        { gridIndex: 2, scale: true, splitNumber: 2, axisLabel: { fontSize: 10 } },
-      ],
-      dataZoom: [
-        { type: 'inside', xAxisIndex: [0, 1, 2], start: Math.max(0, 100 - (120 / Math.max(dates.length, 1)) * 100), end: 100 },
-      ],
-      series: [
-        {
-          name: bars.code,
-          type: 'candlestick',
-          data: candles,
-          itemStyle: { color: '#ef4444', color0: '#10b981', borderColor: '#ef4444', borderColor0: '#10b981' },
-        },
-        { name: '上轨', type: 'line', data: bars.bars.map((b) => b.boll_upper), showSymbol: false, lineStyle: { width: 1, color: '#f59e0b' } },
-        { name: '中轨', type: 'line', data: bars.bars.map((b) => b.boll_mid), showSymbol: false, lineStyle: { width: 1, color: '#3b82f6' } },
-        { name: '下轨', type: 'line', data: bars.bars.map((b) => b.boll_lower), showSymbol: false, lineStyle: { width: 1, color: '#a855f7' } },
-        { name: 'MACD', type: 'bar', xAxisIndex: 1, yAxisIndex: 1, data: bars.bars.map((b) => b.macd) },
-        { name: 'K', type: 'line', xAxisIndex: 2, yAxisIndex: 2, data: bars.bars.map((b) => b.k), showSymbol: false, lineStyle: { width: 1 } },
-        { name: 'D', type: 'line', xAxisIndex: 2, yAxisIndex: 2, data: bars.bars.map((b) => b.d), showSymbol: false, lineStyle: { width: 1 } },
-        { name: 'J', type: 'line', xAxisIndex: 2, yAxisIndex: 2, data: bars.bars.map((b) => b.j), showSymbol: false, lineStyle: { width: 1 } },
-      ],
-    };
-  }, [bars]);
-
   const doneCount = stats ? stats.rated + stats.skipped : 0;
 
   return (
@@ -497,16 +454,22 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
           <button
             type="button"
             onClick={() => togglePref('blind')}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 6, border: '1px solid rgba(148,163,184,0.35)', background: prefs.blind ? '#4f46e5' : 'transparent', color: '#f8fafc', cursor: 'pointer' }}
+            title="盲评：开启后隐藏得分、名次、编排规则名与命中区间高亮，避免被系统打分带偏，只看 K 线和指标判断（已自动保存到数据库）。"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '4px 10px', borderRadius: 6, border: '1px solid rgba(148,163,184,0.35)', background: prefs.blind ? '#4f46e5' : 'transparent', color: '#f8fafc', cursor: 'pointer' }}
           >
-            {prefs.blind ? <EyeOff size={13} /> : <Eye size={13} />} 盲评{prefs.blind ? '已开' : '关'}
+            {prefs.blind ? <EyeOff size={13} /> : <Eye size={13} />}
+            <span>盲评：{prefs.blind ? '开' : '关'}</span>
+            <HelpCircle size={12} style={{ opacity: 0.7 }} />
           </button>
           <button
             type="button"
             onClick={() => togglePref('auto_near')}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 6, border: '1px solid rgba(148,163,184,0.35)', background: prefs.auto_near ? '#d97706' : 'transparent', color: '#f8fafc', cursor: 'pointer' }}
+            title="差一点自动复看：开启后，每当评为「3 差一点」会自动安排下一交易日（跳过周末）复看；改评/撤销/跳过时仅取消自动计划，不动手动计划（已自动保存到数据库）。"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '4px 10px', borderRadius: 6, border: '1px solid rgba(148,163,184,0.35)', background: prefs.auto_near ? '#d97706' : 'transparent', color: '#f8fafc', cursor: 'pointer' }}
           >
-            <CalendarClock size={13} /> 差一点自动复看{prefs.auto_near ? '已开' : '关'}
+            <CalendarClock size={13} />
+            <span>差一点自动复看：{prefs.auto_near ? '开' : '关'}</span>
+            <HelpCircle size={12} style={{ opacity: 0.7 }} />
           </button>
           <button
             type="button"
@@ -580,10 +543,36 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
         <div style={{ display: 'flex', gap: 12, alignItems: 'stretch', minHeight: 460 }}>
           {/* 左侧名单 */}
           {!listCollapsed && (
-            <aside style={{ width: 220, flexShrink: 0, maxHeight: 540, overflowY: 'auto', borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid rgba(148,163,184,0.2)', padding: 6 }}>
+            <aside style={{ width: 256, flexShrink: 0, maxHeight: 620, overflowY: 'auto', borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid rgba(148,163,184,0.2)', padding: 6 }}>
+              {!prefs.blind && patternGroups.length > 0 && (
+                <div style={{ marginBottom: 8 }}>
+                  <select
+                    value={patternFilter}
+                    onChange={(e) => setPatternFilter(e.target.value)}
+                    aria-label="按编排规则分类筛选"
+                    style={{
+                      width: '100%',
+                      padding: '6px 8px',
+                      borderRadius: 6,
+                      border: '1px solid rgba(56,189,248,0.35)',
+                      background: 'rgba(15,23,42,0.9)',
+                      color: '#f8fafc',
+                      fontSize: 12,
+                    }}
+                  >
+                    <option value="">全部编排规则（{patternGroups.reduce((s, g) => s + g.count, 0)}）</option>
+                    {patternGroups.map((pg) => (
+                      <option key={pg.pattern_key} value={pg.pattern_key}>
+                        {pg.pattern_name}（{pg.count}）
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               {tasks.length === 0 && <div style={{ padding: 12, fontSize: 12, opacity: 0.75 }}>当前队列暂无任务。</div>}
               {tasks.map((t) => {
                 const active = t.task_id === currentTaskId;
+                const extraPatCount = Math.max(0, (t.pattern_keys?.length || 0) - 1);
                 return (
                   <button
                     key={t.task_id}
@@ -594,7 +583,8 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
                       textAlign: 'left',
                       display: 'flex',
                       justifyContent: 'space-between',
-                      alignItems: 'center',
+                      alignItems: 'flex-start',
+                      gap: 6,
                       padding: '7px 8px',
                       marginBottom: 4,
                       borderRadius: 6,
@@ -605,11 +595,29 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
                       fontSize: 12,
                     }}
                   >
-                    <span>
-                      <strong style={{ fontFamily: 'monospace' }}>{t.code}</strong>
-                      <div style={{ opacity: 0.75 }}>{t.name || t.target_date}</div>
+                    <span style={{ minWidth: 0, flex: 1 }}>
+                      <div>
+                        <strong style={{ fontFamily: 'monospace' }}>{t.code}</strong>
+                        <span style={{ marginLeft: 6, opacity: 0.8 }}>{t.name || t.target_date}</span>
+                      </div>
+                      {!prefs.blind && t.best_pattern_name && (
+                        <div
+                          style={{
+                            marginTop: 2,
+                            fontSize: 11,
+                            color: '#7dd3fc',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={t.best_pattern_name}
+                        >
+                          {t.best_pattern_name}
+                          {extraPatCount > 0 ? ` +${extraPatCount}` : ''}
+                        </div>
+                      )}
                     </span>
-                    <span style={{ textAlign: 'right' }}>
+                    <span style={{ textAlign: 'right', flexShrink: 0 }}>
                       {t.state === 'rated' && t.grade && (
                         <span style={{ color: GRADE_COLOR[t.grade], fontWeight: 600 }}>{GRADE_LABEL[t.grade]}</span>
                       )}
@@ -642,6 +650,23 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                     <strong style={{ fontSize: 16, fontFamily: 'monospace', color: '#f8fafc' }}>{currentTask.code}</strong>
                     <span>{currentTask.name}</span>
+                    {!prefs.blind && currentTask.best_pattern_name && (
+                      <span
+                        style={{
+                          padding: '2px 8px',
+                          borderRadius: 999,
+                          background: 'rgba(56,189,248,0.16)',
+                          border: '1px solid rgba(56,189,248,0.4)',
+                          color: '#7dd3fc',
+                          fontSize: 12,
+                        }}
+                      >
+                        {currentTask.best_pattern_name}
+                        {currentTask.match_start_date && currentTask.match_end_date
+                          ? `（${currentTask.match_start_date} ~ ${currentTask.match_end_date}）`
+                          : ''}
+                      </span>
+                    )}
                     {!prefs.blind && currentTask.score !== null && currentTask.score !== undefined && (
                       <span style={{ fontSize: 12, opacity: 0.8 }}>得分 {currentTask.score.toFixed(2)} · 名次 #{currentTask.rank_all ?? '—'}</span>
                     )}
@@ -680,9 +705,17 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
                   </div>
                 )}
 
-                <div style={{ borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid rgba(148,163,184,0.2)', padding: 8, minHeight: 340 }}>
+                <div style={{ borderRadius: 8, background: 'rgba(15,23,42,0.5)', border: '1px solid rgba(148,163,184,0.2)', padding: 8, minHeight: 520 }}>
                   {!chartReady && <div style={{ padding: 24, textAlign: 'center', opacity: 0.75 }}>正在加载 {currentTask.code} 图表…</div>}
-                  {chartReady && chartOption && <ReactECharts option={chartOption} style={{ height: 340, width: '100%' }} notMerge />}
+                  {chartReady && bars && bars.bars.length > 0 && (
+                    <KlineBollSubpaneChart
+                      bars={bars.bars}
+                      period={period}
+                      height={520}
+                      highlightStart={!prefs.blind ? (currentTask.match_start_date || undefined) : undefined}
+                      highlightEnd={!prefs.blind ? (currentTask.match_end_date || undefined) : undefined}
+                    />
+                  )}
                 </div>
 
                 {/* 底部评价操作栏 */}

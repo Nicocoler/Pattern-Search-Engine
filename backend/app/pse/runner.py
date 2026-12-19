@@ -11,6 +11,7 @@ import logging
 from datetime import date, datetime
 from typing import Any, Callable, Sequence
 
+from psycopg2.extras import Json
 import pandas as pd
 
 from backend.app.boll_pattern.edges import apply_edge_filter_to_matches
@@ -129,6 +130,24 @@ def _list_pool_with_names(codes: Sequence[str] | None = None) -> list[tuple[str,
         return [(str(r["code"]).lower(), str(r.get("name") or "")) for r in cur.fetchall()]
 
 
+def _update_run_progress_counts(run_id: int, counts: dict[str, int]) -> None:
+    """运行过程中原地刷新 pse_scan_runs.counts 供前端轮询展示实时进度。"""
+    try:
+        with db.db_cursor(dict_cursor=False) as (conn, cur):
+            cur.execute(
+                """
+                UPDATE pse_scan_runs
+                SET counts = %s,
+                    updated_at = now()
+                WHERE id = %s AND status = 'running';
+                """,
+                (Json(counts), int(run_id)),
+            )
+            conn.commit()
+    except Exception as ex:
+        logger.debug("刷新运行进度计数失败 run=%s: %s", run_id, ex)
+
+
 def execute_scan_run(
     run_id: int,
     *,
@@ -193,8 +212,21 @@ def execute_scan_run(
         skip_count = 0
         err_count = 0
         match_count = 0
+        n_pool = len(pool)
 
-        for code, name in pool:
+        _update_run_progress_counts(
+            run_id,
+            {
+                "pool": n_pool,
+                "ok": 0,
+                "skipped": 0,
+                "errors": 0,
+                "matches": 0,
+                "candidates": 0,
+            },
+        )
+
+        for idx_i, (code, name) in enumerate(pool, start=1):
             try:
                 df_full = prepare_scan_bars(
                     code,
@@ -289,6 +321,19 @@ def execute_scan_run(
                 logger.warning("PSE 扫描个股失败 run=%s code=%s: %s", run_id, code, ex)
                 member_rows.append({"code": code, "name": name, "outcome": "error", "reason": str(ex)[:300]})
                 err_count += 1
+            finally:
+                if idx_i == 1 or idx_i % 50 == 0 or idx_i == n_pool:
+                    _update_run_progress_counts(
+                        run_id,
+                        {
+                            "pool": n_pool,
+                            "ok": ok_count,
+                            "skipped": skip_count,
+                            "errors": err_count,
+                            "matches": match_count,
+                            "candidates": 0,
+                        },
+                    )
 
         upsert_scan_members(run_id, member_rows)
         for code, hits in raw_matches_by_code.items():

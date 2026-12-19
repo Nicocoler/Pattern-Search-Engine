@@ -33,6 +33,12 @@ from backend.app.pse.common import (
     parse_date_strict,
     parse_id_int,
 )
+from backend.app.pse.desktop_bridge import (
+    FOCUS_STATE,
+    build_desktop_block_codes,
+    push_desktop_block,
+    reconcile_block_codes,
+)
 from backend.app.pse.queries import get_candidate_detail, list_run_candidates
 from backend.app.pse.replay import build_replay_bars
 from backend.app.pse.reviews import (
@@ -281,6 +287,7 @@ def get_reviews(
     target_date: str | None = Query(default=None),
     state: str | None = Query(default=None),
     source: str | None = Query(default=None),
+    pattern_key: str | None = Query(default=None),
     group: str = Query(default="today"),
     limit: int = Query(default=50),
     offset: int = Query(default=0),
@@ -291,6 +298,7 @@ def get_reviews(
                 target_date=target_date,
                 state=state,
                 source=source,
+                pattern_key=pattern_key,
                 group=group,
                 limit=limit,
                 offset=offset,
@@ -388,3 +396,117 @@ def get_daily_stats(
         return _ok(compute_daily_stats(target_date=target_date, scope=scope, run_id=rid))
     except PseError as ex:
         return _err(ex)
+
+
+# -----------------------------------------------------------------------------
+# M3 桌面复盘助手桥接（L1 独立板块同步/对账 + L3/L4 防错股握手）
+# -----------------------------------------------------------------------------
+
+
+class DesktopBlockPushRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["new", "pending"] = "pending"
+    target_date: str | None = None
+
+
+class DesktopBlockReconcileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["new", "pending"] = "pending"
+    target_date: str | None = None
+    actual_codes: list[str] = Field(default_factory=list)
+
+
+class DesktopFocusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str
+    code: str
+    target_date: str
+    expected_version: int = Field(ge=1)
+    request_seq: int | None = None
+
+
+class DesktopFocusReportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_seq: int = Field(ge=1)
+    observed_code: str | None = None
+    status: Literal["observed", "timeout", "disconnected", "unreadable"] = "observed"
+    manual_confirmed: bool = False
+    message: str | None = None
+
+
+@router.get("/desktop/blocks/preview")
+def desktop_block_preview(
+    kind: Literal["new", "pending"] = Query(default="pending"),
+    target_date: str | None = Query(default=None),
+):
+    try:
+        return _ok(build_desktop_block_codes(kind, target_date=target_date))
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.post("/desktop/blocks/push")
+def desktop_block_push(body: DesktopBlockPushRequest):
+    try:
+        return _ok(push_desktop_block(body.kind, target_date=body.target_date))
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.post("/desktop/blocks/reconcile")
+def desktop_block_reconcile(body: DesktopBlockReconcileRequest):
+    try:
+        expected = build_desktop_block_codes(body.kind, target_date=body.target_date)
+        report = reconcile_block_codes(expected["codes"], body.actual_codes)
+        return _ok({
+            "kind": body.kind,
+            "block_name": expected["block_name"],
+            "target_date": expected["target_date"],
+            **report,
+        })
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.get("/desktop/status")
+def desktop_status():
+    from backend.app import tdx_bridge
+
+    return _ok({
+        "bridge": tdx_bridge.status(),
+        "focus": FOCUS_STATE.snapshot(),
+    })
+
+
+@router.post("/desktop/focus")
+def desktop_focus(body: DesktopFocusRequest):
+    try:
+        parse_id_int(body.task_id, field_name="task_id")
+        return _ok(
+            FOCUS_STATE.select_task(
+                task_id=body.task_id,
+                code=body.code,
+                target_date=body.target_date,
+                expected_version=body.expected_version,
+                request_seq=body.request_seq,
+            )
+        )
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.post("/desktop/focus/report")
+def desktop_focus_report(body: DesktopFocusReportRequest):
+    return _ok(
+        FOCUS_STATE.report_observed(
+            request_seq=body.request_seq,
+            observed_code=body.observed_code,
+            status=body.status,
+            manual_confirmed=body.manual_confirmed,
+            message=body.message,
+        )
+    )
