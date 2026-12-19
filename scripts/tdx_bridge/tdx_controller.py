@@ -164,3 +164,28 @@ def verify_switched(
     if last_obs and target_norm and normalize_stock_name(last_obs) != target_norm:
         return {"status": "mismatch", "observed_name": last_obs, "title": last_title}
     return {"status": "manual_confirm", "observed_name": last_obs, "title": last_title}
+
+
+def capture_window_png_bytes(hwnd: int | None = None) -> tuple[bytes | None, str | None]:
+    """抓取通达信主窗口区域为 PNG 字节（需要 Pillow）。返回 (png_bytes, error_msg)。"""
+    target = hwnd if hwnd is not None else find_tdx_main_hwnd()
+    if not target:
+        return None, "未检测到运行中的通达信窗口"
+    try:
+        from io import BytesIO
+        from PIL import ImageGrab
+    except ImportError:
+        return None, "未安装 Pillow，无法自动截图"
+
+    try:
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(target, ctypes.byref(rect)):
+            return None, "无法获取通达信窗口坐标"
+        if rect.right <= rect.left or rect.bottom <= rect.top:
+            return None, "通达信窗口坐标无效（可能已最小化）"
+        img = ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom), all_screens=True)
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue(), None
+    except Exception as ex:
+        return None, f"截图失败: {ex}"

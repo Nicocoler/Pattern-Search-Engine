@@ -40,7 +40,12 @@ PSE_M2_TABLES: tuple[str, ...] = (
     "pse_review_sample_tags",
 )
 
-PSE_ALL_TABLES: tuple[str, ...] = PSE_M1_TABLES + PSE_M2_TABLES
+PSE_M4_TABLES: tuple[str, ...] = (
+    "pse_review_intervals",
+    "pse_sample_attachments",
+)
+
+PSE_ALL_TABLES: tuple[str, ...] = PSE_M1_TABLES + PSE_M2_TABLES + PSE_M4_TABLES
 
 JSONB_COLUMNS: dict[str, set[str]] = {
     "pse_scan_runs": {"config", "counts"},

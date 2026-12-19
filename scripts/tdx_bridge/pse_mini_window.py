@@ -11,16 +11,19 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import threading
 import tkinter as tk
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
+import webbrowser
 from pathlib import Path
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 from typing import Any, Callable
 
 import tdx_controller
@@ -413,6 +416,18 @@ class PseMiniWindow:
             cursor="hand2",
             command=self.refresh_and_flush,
         ).pack(side=tk.LEFT)
+        tk.Button(
+            self.more_drawer,
+            text="采集当前通达信历史形态 (Alt+C)",
+            bg="#4f46e5",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=8,
+            pady=4,
+            font=("Microsoft YaHei UI", 8),
+            cursor="hand2",
+            command=self.open_capture_dialog,
+        ).pack(fill=tk.X, pady=(4, 0))
 
         # 快捷键（仅 Alt+组合键，输入备注期间禁用）
         for key, grade in [("1", "perfect"), ("2", "good"), ("3", "near"), ("4", "reject")]:
@@ -420,6 +435,7 @@ class PseMiniWindow:
         root.bind("<Alt-Key-t>", lambda _e: self.copy_code() if not self.note_mode else None)
         root.bind("<Alt-Key-r>", lambda _e: self.toggle_drawer("schedule") if not self.note_mode else None)
         root.bind("<Alt-Key-n>", lambda _e: self.toggle_drawer("note") if not self.note_mode else None)
+        root.bind("<Alt-Key-c>", lambda _e: self.open_capture_dialog() if not self.note_mode else None)
         root.bind("<Escape>", lambda _e: self.close_drawer())
 
         self._update_note_target_styles()
@@ -641,6 +657,139 @@ class PseMiniWindow:
                     {"action": "cancel_schedule", "followup_id": fid}
                 ),
             ).pack(side=tk.RIGHT, padx=2, pady=1)
+
+    def open_capture_dialog(self) -> None:
+        """弹出「采集历史形态」对话框（场景三）。"""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("采集历史形态")
+        dlg.attributes("-topmost", True)
+        dlg_w, dlg_h = 360, 368
+        self.root.update_idletasks()
+        px = self.root.winfo_rootx()
+        py = self.root.winfo_rooty()
+        pw = max(self.WIDTH, self.root.winfo_width())
+        ph = self.root.winfo_height()
+        sw = dlg.winfo_screenwidth()
+        sh = dlg.winfo_screenheight()
+        # 优先贴在复盘小窗正下方并右对齐；下方空间不够则贴在上方
+        dx = max(8, min(px + pw - dlg_w, sw - dlg_w - 8))
+        dy = py + ph + 8
+        if dy + dlg_h > sh - 40:
+            dy = max(8, py - dlg_h - 8)
+        dlg.geometry(f"{dlg_w}x{dlg_h}+{dx}+{dy}")
+        dlg.configure(bg=THEME["bg"])
+        dlg.resizable(False, False)
+
+        # 自动尝试读取通达信当前分析图股票名称并反查代码
+        init_code = str((self.current_task or {}).get("code") or "")
+        init_name = str((self.current_task or {}).get("name") or "")
+        obs_name, _title = tdx_controller.read_active_chart_name()
+        if obs_name:
+            init_name = obs_name
+            try:
+                q = urllib.parse.urlencode({"q": obs_name, "limit": 5})
+                st, resp = _http_json("GET", f"{self.api_base}/api/stocks/search?{q}", timeout=3.0)
+                if st == 200 and resp.get("success"):
+                    items = (resp.get("data") or {}).get("items") or []
+                    exact = next((i for i in items if tdx_controller.normalize_stock_name(i.get("name")) == tdx_controller.normalize_stock_name(obs_name)), None)
+                    picked = exact or (items[0] if items else None)
+                    if picked:
+                        init_code = str(picked.get("code") or init_code)
+                        init_name = str(picked.get("name") or obs_name)
+            except Exception:
+                pass
+
+        frame = tk.Frame(dlg, bg=THEME["bg"], padx=14, pady=12)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(frame, text="采集历史形态（不计入日常认可率）", fg=THEME["text"], bg=THEME["bg"], font=("Microsoft YaHei UI", 10, "bold")).pack(anchor=tk.W, pady=(0, 8))
+
+        def mk_row(label: str):
+            r = tk.Frame(frame, bg=THEME["bg"])
+            r.pack(fill=tk.X, pady=3)
+            tk.Label(r, text=label, width=9, anchor=tk.W, fg=THEME["subtext"], bg=THEME["bg"], font=("Microsoft YaHei UI", 9)).pack(side=tk.LEFT)
+            return r
+
+        r_code = mk_row("股票代码")
+        code_var = tk.StringVar(master=dlg, value=init_code)
+        tk.Entry(r_code, textvariable=code_var, bg=THEME["surface"], fg=THEME["text"], insertbackground=THEME["text"], relief=tk.FLAT).pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=2)
+        if init_name:
+            tk.Label(r_code, text=init_name, fg=THEME["ok"], bg=THEME["bg"], font=("Microsoft YaHei UI", 9)).pack(side=tk.LEFT, padx=(6, 0))
+
+        r_period = mk_row("周期")
+        period_var = tk.StringVar(master=dlg, value="日线")
+        ttk.Combobox(r_period, textvariable=period_var, values=("日线", "周线", "月线"), state="readonly", width=10).pack(side=tk.LEFT)
+
+        r_date = mk_row("理想日期")
+        date_var = tk.StringVar(master=dlg, value="")
+        tk.Entry(r_date, textvariable=date_var, bg=THEME["surface"], fg=THEME["text"], insertbackground=THEME["text"], relief=tk.FLAT).pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=2)
+        tk.Label(r_date, text="YYYY-MM-DD 可空", fg=THEME["muted"], bg=THEME["bg"], font=("Microsoft YaHei UI", 7)).pack(side=tk.LEFT, padx=(4, 0))
+
+        r_grade = mk_row("评价")
+        grade_var = tk.StringVar(master=dlg, value="完美")
+        ttk.Combobox(r_grade, textvariable=grade_var, values=("完美", "符合", "差一点", "不符合"), state="readonly", width=10).pack(side=tk.LEFT)
+
+        save_shot_var = tk.BooleanVar(master=dlg, value=True)
+        open_web_var = tk.BooleanVar(master=dlg, value=False)
+        tk.Checkbutton(frame, text="保存当前通达信图表截图（含未来走势标记）", variable=save_shot_var, bg=THEME["bg"], fg=THEME["subtext"], selectcolor=THEME["surface"], activebackground=THEME["bg"], font=("Microsoft YaHei UI", 8)).pack(anchor=tk.W, pady=(6, 1))
+        tk.Checkbutton(frame, text="保存后打开 PSE 网页精细标注", variable=open_web_var, bg=THEME["bg"], fg=THEME["subtext"], selectcolor=THEME["surface"], activebackground=THEME["bg"], font=("Microsoft YaHei UI", 8)).pack(anchor=tk.W, pady=(0, 6))
+
+        tk.Label(frame, text="备注：", fg=THEME["subtext"], bg=THEME["bg"], font=("Microsoft YaHei UI", 8)).pack(anchor=tk.W)
+        note_text = tk.Text(frame, height=3, bg=THEME["surface"], fg=THEME["text"], insertbackground=THEME["text"], relief=tk.FLAT, font=("Microsoft YaHei UI", 9))
+        note_text.pack(fill=tk.X, pady=(2, 8))
+
+        grade_map = {"完美": "perfect", "符合": "good", "差一点": "near", "不符合": "reject"}
+
+        def do_save(force_open_web: bool = False) -> None:
+            raw_code = code_var.get().strip().lower()
+            if not raw_code:
+                messagebox.showwarning("提示", "请填写证券代码（如 sh600612）", parent=dlg)
+                return
+            payload: dict[str, Any] = {
+                "code": raw_code,
+                "grade": grade_map.get(grade_var.get(), "perfect"),
+                "note": f"[{period_var.get()}] {note_text.get('1.0', tk.END).strip()}".strip(),
+            }
+            dt_str = date_var.get().strip()
+            if dt_str:
+                payload["as_of"] = dt_str
+            try:
+                st, resp = _http_json("POST", f"{self.api_base}/api/pse/v1/samples", payload, timeout=8.0)
+                if st not in (200, 201) or not resp.get("success"):
+                    messagebox.showerror("保存失败", (resp.get("error") or {}).get("message") or f"HTTP {st}", parent=dlg)
+                    return
+                sample_id = resp["data"]["sample_id"]
+                shot_msg = ""
+                if save_shot_var.get():
+                    png_bytes, shot_err = tdx_controller.capture_window_png_bytes()
+                    if png_bytes:
+                        att_st, att_resp = _http_json(
+                            "POST",
+                            f"{self.api_base}/api/pse/v1/samples/{sample_id}/attachments",
+                            {
+                                "filename": f"tdx_{digits_only_code(raw_code)}.png",
+                                "content_type": "image/png",
+                                "content_base64": base64.b64encode(png_bytes).decode("ascii"),
+                                "source": "original_screenshot",
+                                "contains_future": True,
+                            },
+                            timeout=15.0,
+                        )
+                        shot_msg = "（含截图）" if (att_st in (200, 201) and att_resp.get("success")) else "（截图上传失败）"
+                    else:
+                        shot_msg = f"（截图跳过：{shot_err}）"
+                self._set_notice(f"已采集样本 #{sample_id} {digits_only_code(raw_code)}{shot_msg}")
+                if force_open_web or open_web_var.get():
+                    base_web = os.getenv("PSE_WEB_URL", "http://localhost:5173").rstrip("/")
+                    webbrowser.open(f"{base_web}/?tab=pse_samples&sample_id={sample_id}")
+                dlg.destroy()
+            except Exception as ex:
+                messagebox.showerror("网络错误", str(ex), parent=dlg)
+
+        btn_row = tk.Frame(frame, bg=THEME["bg"])
+        btn_row.pack(fill=tk.X)
+        tk.Button(btn_row, text="快速保存", bg=THEME["perfect"], fg="#ffffff", relief=tk.FLAT, padx=14, pady=5, cursor="hand2", command=lambda: do_save(False)).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4))
+        tk.Button(btn_row, text="精细录入", bg=THEME["good"], fg="#ffffff", relief=tk.FLAT, padx=14, pady=5, cursor="hand2", command=lambda: do_save(True)).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(4, 0))
 
     def copy_code(self) -> None:
         if not self.current_task:

@@ -13,7 +13,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.app.core import db
@@ -38,6 +38,22 @@ from backend.app.pse.desktop_bridge import (
     build_desktop_block_codes,
     push_desktop_block,
     reconcile_block_codes,
+)
+from backend.app.pse.history_samples import (
+    create_history_sample,
+    create_or_get_tag,
+    delete_attachment,
+    delete_history_sample,
+    get_attachment_file,
+    get_history_sample_detail,
+    get_sample_bars,
+    list_history_samples,
+    list_tags,
+    replay_sample_against_current_rules,
+    replace_sample_intervals,
+    save_sample_attachment,
+    set_sample_tags,
+    update_history_sample,
 )
 from backend.app.pse.queries import get_candidate_detail, list_run_candidates
 from backend.app.pse.replay import build_replay_bars
@@ -510,3 +526,243 @@ def desktop_focus_report(body: DesktopFocusReportRequest):
             message=body.message,
         )
     )
+
+
+# -----------------------------------------------------------------------------
+# M4 历史形态采集、区间、标签、附件与规则覆盖重放
+# -----------------------------------------------------------------------------
+
+
+class CreateHistorySampleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str
+    grade: Literal["perfect", "good", "near", "reject"] | None = None
+    as_of: str | None = None
+    note: str = ""
+    state: Literal["draft", "active", "inactive"] | None = None
+    view_state: dict[str, Any] | None = None
+
+
+class UpdateHistorySampleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    as_of: str | None = None
+    clear_as_of: bool = False
+    grade: Literal["perfect", "good", "near", "reject"] | None = None
+    note: str | None = None
+    state: Literal["draft", "active", "inactive"] | None = None
+    view_state: dict[str, Any] | None = None
+
+
+class IntervalItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["visible", "focus", "ideal"]
+    start_date: str
+    end_date: str
+    note: str = ""
+
+
+class ReplaceIntervalsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    intervals: list[IntervalItem] = Field(default_factory=list)
+
+
+class CreateTagRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+
+
+class SetSampleTagsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tag_ids: list[str] = Field(default_factory=list)
+
+
+class SampleReplayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    window_bars: int = Field(default=60, gt=0, le=500)
+
+
+@router.get("/samples")
+def get_samples(
+    code: str | None = Query(default=None),
+    state: str | None = Query(default=None),
+    grade: str | None = Query(default=None),
+    limit: int = Query(default=50),
+    offset: int = Query(default=0),
+):
+    try:
+        return _ok(list_history_samples(code=code, state=state, grade=grade, limit=limit, offset=offset))
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.post("/samples")
+def post_sample(body: CreateHistorySampleRequest):
+    try:
+        data = create_history_sample(
+            code=body.code,
+            grade=body.grade,
+            as_of=body.as_of,
+            note=body.note,
+            state=body.state,
+            view_state=body.view_state,
+        )
+        return _ok(data, status_code=201)
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.get("/samples/{sample_id}")
+def get_sample(sample_id: str):
+    try:
+        sid = parse_id_int(sample_id, field_name="sample_id")
+        return _ok(get_history_sample_detail(sid))
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.patch("/samples/{sample_id}")
+def patch_sample(sample_id: str, body: UpdateHistorySampleRequest):
+    try:
+        sid = parse_id_int(sample_id, field_name="sample_id")
+        return _ok(
+            update_history_sample(
+                sid,
+                as_of=body.as_of,
+                clear_as_of=body.clear_as_of,
+                grade=body.grade,
+                note=body.note,
+                state=body.state,
+                view_state=body.view_state,
+            )
+        )
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.delete("/samples/{sample_id}")
+def remove_sample(sample_id: str):
+    try:
+        sid = parse_id_int(sample_id, field_name="sample_id")
+        delete_history_sample(sid)
+        return _ok({"deleted": True, "sample_id": str(sid)})
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.put("/samples/{sample_id}/intervals")
+def put_sample_intervals(sample_id: str, body: ReplaceIntervalsRequest):
+    try:
+        sid = parse_id_int(sample_id, field_name="sample_id")
+        saved = replace_sample_intervals(sid, [i.model_dump() for i in body.intervals])
+        return _ok({"items": saved})
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.get("/tags")
+def get_all_tags():
+    try:
+        return _ok({"items": list_tags()})
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.post("/tags")
+def post_tag(body: CreateTagRequest):
+    try:
+        return _ok(create_or_get_tag(body.name), status_code=201)
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.put("/samples/{sample_id}/tags")
+def put_sample_tags(sample_id: str, body: SetSampleTagsRequest):
+    try:
+        sid = parse_id_int(sample_id, field_name="sample_id")
+        return _ok({"items": set_sample_tags(sid, body.tag_ids)})
+    except PseError as ex:
+        return _err(ex)
+
+
+class CreateAttachmentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    filename: str
+    content_type: str = "image/png"
+    content_base64: str
+    source: Literal["original_screenshot", "replay_image", "other"] = "original_screenshot"
+    contains_future: bool = True
+    caption: str = ""
+
+
+@router.post("/samples/{sample_id}/attachments")
+def post_sample_attachment(sample_id: str, body: CreateAttachmentRequest):
+    import base64
+
+    try:
+        sid = parse_id_int(sample_id, field_name="sample_id")
+        try:
+            content = base64.b64decode(body.content_base64, validate=True)
+        except Exception as ex:
+            raise InvalidInputError("content_base64 解码失败") from ex
+        data = save_sample_attachment(
+            sid,
+            filename=body.filename,
+            content_type=body.content_type,
+            content=content,
+            source=body.source,
+            contains_future=body.contains_future,
+            caption=body.caption,
+        )
+        return _ok(data, status_code=201)
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.get("/attachments/{attachment_id}")
+def read_attachment(attachment_id: str):
+    try:
+        aid = parse_id_int(attachment_id, field_name="attachment_id")
+        path, meta = get_attachment_file(aid)
+        return FileResponse(path, media_type=meta["content_type"], filename=meta["filename"])
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.delete("/attachments/{attachment_id}")
+def remove_attachment(attachment_id: str):
+    try:
+        aid = parse_id_int(attachment_id, field_name="attachment_id")
+        delete_attachment(aid)
+        return _ok({"deleted": True, "attachment_id": str(aid)})
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.post("/samples/{sample_id}/replay")
+def post_sample_replay(sample_id: str, body: SampleReplayRequest):
+    try:
+        sid = parse_id_int(sample_id, field_name="sample_id")
+        return _ok(replay_sample_against_current_rules(sid, window_bars=body.window_bars))
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.get("/samples/{sample_id}/bars")
+def read_sample_bars(
+    sample_id: str,
+    period: str = Query(default="daily"),
+    view: str = Query(default="as_of"),
+):
+    try:
+        sid = parse_id_int(sample_id, field_name="sample_id")
+        return _ok(get_sample_bars(sid, period=period, view=view))
+    except PseError as ex:
+        return _err(ex)

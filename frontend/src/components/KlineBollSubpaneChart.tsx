@@ -1,5 +1,28 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactECharts from 'echarts-for-react';
+
+const LS_VISIBLE_BARS = 'pse_chart_visible_bars';
+const LS_MAIN_PCT = 'pse_chart_main_pct';
+
+function readStoredNum(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(n)));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStoredNum(key: string, val: number): void {
+  try {
+    window.localStorage.setItem(key, String(Math.round(val)));
+  } catch {
+    // 忽略无痕/受限环境存储错误
+  }
+}
 
 export interface KlineSubpaneBar {
   date: string;
@@ -98,8 +121,62 @@ export default function KlineBollSubpaneChart({
   const idxRef = useRef<number | null>(null);
   const barsRef = useRef<KlineSubpaneBar[]>(bars);
   const tooltipCacheRef = useRef<{ index: number; html: string } | null>(null);
+  const [visibleBars, setVisibleBars] = useState<number>(() => readStoredNum(LS_VISIBLE_BARS, 120, 20, 500));
+  const [mainPct, setMainPct] = useState<number>(() => readStoredNum(LS_MAIN_PCT, 48, 30, 65));
+  const zoomRangeRef = useRef<{ start: number; end: number }>({ start: 0, end: 100 });
 
   const candleName = periodCandleName(period);
+
+  const subPct = Math.max(10, (100 - 5 - mainPct - 5 - 5 - 4) / 2);
+  const macdTop = 5 + mainPct + 5;
+  const kdjTop = macdTop + subPct + 5;
+
+  const updateMainPct = useCallback((next: number) => {
+    const clamped = Math.min(65, Math.max(30, Math.round(next)));
+    setMainPct(clamped);
+    writeStoredNum(LS_MAIN_PCT, clamped);
+  }, []);
+
+  const applyZoomRange = useCallback((start: number, end: number) => {
+    const s = Math.max(0, Math.min(99, start));
+    const e = Math.max(s + 1, Math.min(100, end));
+    zoomRangeRef.current = { start: s, end: e };
+    const inst = chartRef.current?.getEchartsInstance?.();
+    inst?.dispatchAction({ type: 'dataZoom', dataZoomIndex: 0, start: s, end: e });
+    const count = barsRef.current.length;
+    if (count > 0) {
+      const vis = Math.min(500, Math.max(20, Math.round(((e - s) / 100) * count)));
+      writeStoredNum(LS_VISIBLE_BARS, vis);
+      setVisibleBars(vis);
+    }
+  }, []);
+
+  const handleKeyDown = useCallback(
+    (ev: React.KeyboardEvent<HTMLDivElement>) => {
+      const { start, end } = zoomRangeRef.current;
+      const span = Math.max(2, end - start);
+      if (ev.key === 'ArrowUp' || ev.key === '+' || ev.key === '=') {
+        ev.preventDefault();
+        const nextSpan = Math.max(5, span * 0.8);
+        applyZoomRange(end - nextSpan, end);
+      } else if (ev.key === 'ArrowDown' || ev.key === '-') {
+        ev.preventDefault();
+        const nextSpan = Math.min(100, span * 1.25);
+        applyZoomRange(Math.max(0, end - nextSpan), end);
+      } else if (ev.key === 'ArrowLeft') {
+        ev.preventDefault();
+        const step = Math.max(1, span * 0.15);
+        const ns = Math.max(0, start - step);
+        applyZoomRange(ns, ns + span);
+      } else if (ev.key === 'ArrowRight') {
+        ev.preventDefault();
+        const step = Math.max(1, span * 0.15);
+        const ne = Math.min(100, end + step);
+        applyZoomRange(ne - span, ne);
+      }
+    },
+    [applyZoomRange],
+  );
 
   useEffect(() => {
     barsRef.current = bars;
@@ -140,14 +217,14 @@ export default function KlineBollSubpaneChart({
         {
           id: 'subpane-macd',
           left: 56,
-          top: '32.55%',
+          top: `${(macdTop - 3.2).toFixed(2)}%`,
           padding: 0,
           ...buildMacdSubpaneTitle(lastBar),
         },
         {
           id: 'subpane-kdj',
           left: 56,
-          top: '50.55%',
+          top: `${(kdjTop - 3.2).toFixed(2)}%`,
           padding: 0,
           ...buildKdjSubpaneTitle(lastBar),
         },
@@ -159,7 +236,7 @@ export default function KlineBollSubpaneChart({
         {
           type: 'inside',
           xAxisIndex: [0, 1, 2],
-          start: Math.max(0, 100 - (120 / Math.max(xAxisDates.length, 1)) * 100),
+          start: Math.max(0, 100 - (visibleBars / Math.max(xAxisDates.length, 1)) * 100),
           end: 100,
         },
       ],
@@ -220,7 +297,7 @@ export default function KlineBollSubpaneChart({
           _rect: unknown,
           size: { contentSize: number[]; viewSize: number[] },
         ) => {
-          const mainGridBottom = size.viewSize[1] * 0.265;
+          const mainGridBottom = size.viewSize[1] * ((5 + mainPct) / 100);
           const maxX = Math.max(8, size.viewSize[0] - size.contentSize[0] - 8);
           const maxY = Math.max(8, size.viewSize[1] - size.contentSize[1] - 8);
           return [
@@ -240,9 +317,9 @@ export default function KlineBollSubpaneChart({
         textStyle: { color: '#94a3b8', fontSize: 10, padding: [0, 0, 0, 4] },
       },
       grid: [
-        { left: 48, right: 16, top: '5%', height: '21.42%', containLabel: false },
-        { left: 48, right: 16, top: '32.42%', height: '12%', containLabel: false },
-        { left: 48, right: 16, top: '50.42%', bottom: '4%', containLabel: false },
+        { left: 48, right: 16, top: '5%', height: `${mainPct}%`, containLabel: false },
+        { left: 48, right: 16, top: `${macdTop.toFixed(2)}%`, height: `${subPct.toFixed(2)}%`, containLabel: false },
+        { left: 48, right: 16, top: `${kdjTop.toFixed(2)}%`, bottom: '4%', containLabel: false },
       ],
       xAxis: [
         { ...axisCommon, gridIndex: 0, axisLabel: { show: false } },
@@ -403,10 +480,21 @@ export default function KlineBollSubpaneChart({
         },
       ],
     };
-  }, [bars, candleName, highlightStart, highlightEnd]);
+  }, [bars, candleName, highlightStart, highlightEnd, mainPct, macdTop, kdjTop, subPct, visibleBars]);
 
   const onEvents = useMemo(
     () => ({
+      datazoom: (event: { start?: number; end?: number; batch?: Array<{ start?: number; end?: number }> }) => {
+        const src = event?.batch?.[0] || event;
+        if (typeof src?.start === 'number' && typeof src?.end === 'number') {
+          zoomRangeRef.current = { start: src.start, end: src.end };
+          const count = barsRef.current.length;
+          if (count > 0) {
+            const vis = Math.min(500, Math.max(20, Math.round(((src.end - src.start) / 100) * count)));
+            writeStoredNum(LS_VISIBLE_BARS, vis);
+          }
+        }
+      },
       updateAxisPointer: (event: { axesInfo?: Array<{ seriesDataIndices?: Array<{ dataIndex?: number }>; value?: string }> }) => {
         const list = barsRef.current;
         if (!list.length) return;
@@ -466,12 +554,60 @@ export default function KlineBollSubpaneChart({
   }
 
   return (
-    <ReactECharts
-      ref={chartRef}
-      option={option}
-      onEvents={onEvents}
-      style={{ height, width: '100%' }}
-      notMerge
-    />
+    <div
+      tabIndex={0}
+      onKeyDown={handleKeyDown}
+      style={{ outline: 'none' }}
+      title="点击图表后支持键盘 ↑/↓(+/-) 缩放、←/→ 平移，滚轮亦可缩放"
+    >
+      <ReactECharts
+        ref={chartRef}
+        option={option}
+        onEvents={onEvents}
+        style={{ height, width: '100%' }}
+        notMerge
+      />
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 10,
+          marginTop: 4,
+          padding: '2px 4px',
+          fontSize: 11,
+          color: '#94a3b8',
+        }}
+      >
+        <span>滚轮 / ↑↓ 缩放（记忆 {visibleBars} 根） · ←→ 平移</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span>主图占比 {mainPct}%</span>
+          <input
+            type="range"
+            min={30}
+            max={65}
+            value={mainPct}
+            onChange={(e) => updateMainPct(Number(e.target.value))}
+            aria-label="主图高度占比"
+            style={{ width: 90, cursor: 'pointer' }}
+          />
+          <button
+            type="button"
+            onClick={() => updateMainPct(48)}
+            style={{
+              background: 'transparent',
+              border: '1px solid rgba(148,163,184,0.3)',
+              borderRadius: 4,
+              color: '#cbd5e1',
+              fontSize: 10,
+              padding: '1px 6px',
+              cursor: 'pointer',
+            }}
+          >
+            重置
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }

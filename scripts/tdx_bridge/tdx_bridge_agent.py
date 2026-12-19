@@ -827,7 +827,13 @@ def run_gui(cfg: dict) -> int:
 
     root = tk.Tk()
     root.title("通达信同步助手")
-    root.geometry("560x640")
+    win_w, win_h = 560, 640
+    root.update_idletasks()
+    scr_w = root.winfo_screenwidth()
+    scr_h = root.winfo_screenheight()
+    pos_x = max(0, (scr_w - win_w) // 2)
+    pos_y = max(0, (scr_h - win_h) // 2)
+    root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
     root.minsize(520, 580)
     root.configure(bg=C["bg"])
     ico = app_dir() / "tdx_bridge_agent.ico"

@@ -23,12 +23,14 @@ import {
   Ruler,
   History,
   ClipboardCheck,
+  BookmarkPlus,
   X
 } from 'lucide-react';
 import './App.css';
 import { DatePickerField } from './components/DatePickerField';
 import PseHistoryTab from './components/PseHistoryTab';
 import PseReviewTab from './components/PseReviewTab';
+import PseHistorySampleTab from './components/PseHistorySampleTab';
 
 // -----------------------------------------------------------------------------
 // 1. 类型定义 (TypeScript Interface)
@@ -980,7 +982,17 @@ export default function App() {
   const apiBase =
     (import.meta.env.VITE_API_BASE as string | undefined) ??
     (import.meta.env.DEV ? 'http://localhost:8000' : '');
-  const [activeTab, setActiveTab] = useState<'settings' | 'boll_pattern' | 'stock_view' | 'pse_history' | 'pse_review'>('boll_pattern');
+  const [activeTab, setActiveTab] = useState<'settings' | 'boll_pattern' | 'stock_view' | 'pse_history' | 'pse_review' | 'pse_samples'>(() => {
+    try {
+      const t = new URLSearchParams(window.location.search).get('tab');
+      if (t === 'settings' || t === 'boll_pattern' || t === 'stock_view' || t === 'pse_history' || t === 'pse_review' || t === 'pse_samples') {
+        return t;
+      }
+    } catch {
+      // 忽略
+    }
+    return 'boll_pattern';
+  });
   const [toast, setToast] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncingToday, setSyncingToday] = useState(false);
@@ -3516,6 +3528,12 @@ export default function App() {
           <History size={16} /> 扫描历史
         </button>
         <button
+          className={`tab-btn ${activeTab === 'pse_samples' ? 'active' : ''}`}
+          onClick={() => setActiveTab('pse_samples')}
+        >
+          <BookmarkPlus size={16} /> 历史采集
+        </button>
+        <button
           className={`tab-btn ${activeTab === 'settings' ? 'active' : ''}`}
           onClick={() => setActiveTab('settings')}
         >
@@ -5146,6 +5164,9 @@ export default function App() {
 
           {/* ==================== 5. PSE 每日复盘工作台 Tab (M2-08～M2-10) ==================== */}
           {activeTab === 'pse_review' && <PseReviewTab apiBase={apiBase} />}
+
+          {/* ==================== 6. PSE 历史形态采集 Tab (M4) ==================== */}
+          {activeTab === 'pse_samples' && <PseHistorySampleTab apiBase={apiBase} />}
 
         </section>
       </main>
