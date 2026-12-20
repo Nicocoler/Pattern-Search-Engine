@@ -335,6 +335,7 @@ export default function PseHistoryTab({ apiBase }: { apiBase: string }) {
         purpose: 'formal',
         period: 'daily',
         window_bars: 60,
+        end_within: 1,
       };
       if (dateFilter.trim()) payload.trade_date = dateFilter.trim();
       const res = await fetch(`${apiBase}/api/pse/v1/runs`, {

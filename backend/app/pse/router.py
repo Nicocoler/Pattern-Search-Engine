@@ -21,9 +21,9 @@ from backend.app.core.config import settings
 from backend.app.core.timeutil import today_beijing
 from backend.app.pse.common import (
     DEFAULT_END_WITHIN,
+    DEFAULT_FORMAL_SCOPE,
     DEFAULT_PERIOD,
     DEFAULT_WINDOW_BARS,
-    SCOPE_DAILY_MARKET_V1,
     SCOPE_RESEARCH_PREFIX,
     InvalidInputError,
     PseError,
@@ -140,7 +140,7 @@ def post_run(body: CreateRunRequest, background_tasks: BackgroundTasks):
         if purpose == "formal" and period != "daily":
             raise InvalidInputError("formal 正式批次仅允许 daily 周期")
 
-        scope = SCOPE_DAILY_MARKET_V1 if purpose == "formal" else f"{SCOPE_RESEARCH_PREFIX}{period}_v1"
+        scope = DEFAULT_FORMAL_SCOPE if purpose == "formal" else f"{SCOPE_RESEARCH_PREFIX}{period}_v1"
 
         # 优先检查是否已有同 request_id 记录，避免重试时重新解析最新交易日
         existing = get_scan_run_by_request_id(req_id)

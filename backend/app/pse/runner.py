@@ -28,9 +28,10 @@ from backend.app.core.timeutil import today_beijing
 from backend.app.market_pipeline import CHART_WARMUP_BARS, aggregate_ohlcv, prepare_scan_bars
 from backend.app.pse.aggregation import recent_end_dates_as_of
 from backend.app.pse.common import (
+    DEFAULT_END_WITHIN,
+    DEFAULT_FORMAL_SCOPE,
     DEFAULT_OWNER,
     DEFAULT_WINDOW_BARS,
-    SCOPE_DAILY_MARKET_V1,
     InvalidInputError,
     make_auto_request_id,
 )
@@ -407,15 +408,16 @@ def run_post_sync_pse_scan(
             row = cur.fetchone()
         trade_date = row["d"] if row and row.get("d") else today_beijing()
 
-    req_id = make_auto_request_id(sync_event_id, SCOPE_DAILY_MARKET_V1)
+    req_id = make_auto_request_id(sync_event_id, DEFAULT_FORMAL_SCOPE)
     run, _created = create_or_get_scan_run(
         request_id=req_id,
         origin=origin,
         purpose="formal",
-        scope=SCOPE_DAILY_MARKET_V1,
+        scope=DEFAULT_FORMAL_SCOPE,
         trade_date=trade_date,
         period="daily",
         window_bars=window_days,
+        end_within=DEFAULT_END_WITHIN,
     )
     if run["status"] != "queued":
         return run

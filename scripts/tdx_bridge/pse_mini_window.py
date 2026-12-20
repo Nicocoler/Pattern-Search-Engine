@@ -15,6 +15,7 @@ import base64
 import json
 import os
 import re
+import ssl
 import threading
 import tkinter as tk
 import urllib.error
@@ -88,6 +89,7 @@ def _http_json(
     url: str,
     payload: dict[str, Any] | None = None,
     timeout: float = 5.0,
+    ssl_verify: bool = True,
 ) -> tuple[int, dict[str, Any]]:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(
@@ -96,8 +98,11 @@ def _http_json(
         method=method,
         headers={"Content-Type": "application/json"} if data is not None else {},
     )
+    ctx = None
+    if url.lower().startswith("https://") and not ssl_verify:
+        ctx = ssl._create_unverified_context()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as ex:
         raw = ex.read().decode("utf-8", errors="replace")
@@ -109,7 +114,7 @@ def _http_json(
 
 class PseMiniWindow:
     WIDTH = 352
-    HEIGHT_BASE = 228
+    HEIGHT_BASE = 258
     HEIGHT_COLLAPSED = 44
 
     def __init__(
@@ -117,10 +122,12 @@ class PseMiniWindow:
         root: tk.Tk | tk.Toplevel,
         api_base: str = DEFAULT_API_BASE,
         on_sync_review_blocks: Callable[[], None] | None = None,
+        ssl_verify: bool = True,
     ) -> None:
         self.root = root
         self.api_base = api_base.rstrip("/")
         self.on_sync_review_blocks = on_sync_review_blocks
+        self.ssl_verify = bool(ssl_verify)
         self.queue = OfflineOpQueue()
         self.collapsed = False
         self.current_task: dict[str, Any] | None = None
@@ -134,6 +141,10 @@ class PseMiniWindow:
         self.tdx_seq = 0
         self.tdx_status = "idle"  # idle | switching | confirmed | mismatch | manual_confirm | not_found
         self.tdx_observed_name: str | None = None
+        self.pattern_key_filter: str = ""
+        self.pattern_groups: list[dict[str, Any]] = []
+        self._pattern_label_to_key: dict[str, str] = {}
+        self.pattern_var = tk.StringVar(master=root, value="全部编排规则")
 
         root.title("PSE 复盘小窗")
         root.attributes("-topmost", True)
@@ -221,6 +232,25 @@ class PseMiniWindow:
             cursor="hand2",
         )
         self.jump_btn.pack(side=tk.RIGHT, padx=(0, 4))
+
+        # 2a-1. 布林编排规则过滤下拉（优先复盘指定规则）
+        self.pattern_row = tk.Frame(self.body, bg=THEME["bg"])
+        self.pattern_row.pack(fill=tk.X, pady=(0, 5))
+        tk.Label(
+            self.pattern_row,
+            text="编排",
+            fg=THEME["muted"],
+            bg=THEME["bg"],
+            font=("Microsoft YaHei UI", 8),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        self.pattern_combo = ttk.Combobox(
+            self.pattern_row,
+            textvariable=self.pattern_var,
+            state="readonly",
+            font=("Microsoft YaHei UI", 8),
+        )
+        self.pattern_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.pattern_combo.bind("<<ComboboxSelected>>", self._on_pattern_selected)
 
         # 2a-2. 通达信 L4 核对状态行
         self.tdx_label = tk.Label(
@@ -442,6 +472,21 @@ class PseMiniWindow:
         self.refresh_and_flush()
         self._resize_to_fit()
         self.root.after(800, self._poll_tdx_title)
+
+    def _api(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        timeout: float = 5.0,
+    ) -> tuple[int, dict[str, Any]]:
+        return _http_json(
+            method,
+            f"{self.api_base}{path}",
+            payload,
+            timeout=timeout,
+            ssl_verify=self.ssl_verify,
+        )
 
     def _resize_to_fit(self) -> None:
         if self.collapsed:
@@ -688,7 +733,7 @@ class PseMiniWindow:
             init_name = obs_name
             try:
                 q = urllib.parse.urlencode({"q": obs_name, "limit": 5})
-                st, resp = _http_json("GET", f"{self.api_base}/api/stocks/search?{q}", timeout=3.0)
+                st, resp = self._api("GET", f"/api/stocks/search?{q}", timeout=3.0)
                 if st == 200 and resp.get("success"):
                     items = (resp.get("data") or {}).get("items") or []
                     exact = next((i for i in items if tdx_controller.normalize_stock_name(i.get("name")) == tdx_controller.normalize_stock_name(obs_name)), None)
@@ -754,7 +799,7 @@ class PseMiniWindow:
             if dt_str:
                 payload["as_of"] = dt_str
             try:
-                st, resp = _http_json("POST", f"{self.api_base}/api/pse/v1/samples", payload, timeout=8.0)
+                st, resp = self._api("POST", "/api/pse/v1/samples", payload, timeout=8.0)
                 if st not in (200, 201) or not resp.get("success"):
                     messagebox.showerror("保存失败", (resp.get("error") or {}).get("message") or f"HTTP {st}", parent=dlg)
                     return
@@ -763,9 +808,9 @@ class PseMiniWindow:
                 if save_shot_var.get():
                     png_bytes, shot_err = tdx_controller.capture_window_png_bytes()
                     if png_bytes:
-                        att_st, att_resp = _http_json(
+                        att_st, att_resp = self._api(
                             "POST",
-                            f"{self.api_base}/api/pse/v1/samples/{sample_id}/attachments",
+                            f"/api/pse/v1/samples/{sample_id}/attachments",
                             {
                                 "filename": f"tdx_{digits_only_code(raw_code)}.png",
                                 "content_type": "image/png",
@@ -813,8 +858,8 @@ class PseMiniWindow:
 
         def _push():
             try:
-                _http_json("POST", f"{self.api_base}/api/pse/v1/desktop/blocks/push", {"kind": "new"})
-                code, resp = _http_json("POST", f"{self.api_base}/api/pse/v1/desktop/blocks/push", {"kind": "pending"})
+                self._api("POST", "/api/pse/v1/desktop/blocks/push", {"kind": "new"})
+                code, resp = self._api("POST", "/api/pse/v1/desktop/blocks/push", {"kind": "pending"})
                 if code == 200 and resp.get("success"):
                     n = resp["data"].get("code_count", 0)
                     self.root.after(0, lambda: self._set_notice(f"已推送 PSE待看({n}只)"))
@@ -832,20 +877,73 @@ class PseMiniWindow:
         self._set_notice(f"已安排 +{offset_sessions} 个交易日复看")
         self.close_drawer()
 
+    def _on_pattern_selected(self, _event=None) -> None:
+        label = self.pattern_var.get()
+        new_key = self._pattern_label_to_key.get(label, "")
+        if new_key == self.pattern_key_filter:
+            return
+        self.pattern_key_filter = new_key
+        self.refresh_and_flush()
+        if self.tdx_link_enabled.get() and self.current_task:
+            self.jump_current_to_tdx()
+
+    def _update_pattern_combo(self, groups: list[dict[str, Any]]) -> None:
+        self.pattern_groups = list(groups or [])
+        total_cnt = sum(int(g.get("count") or 0) for g in self.pattern_groups)
+        all_label = f"全部编排规则 ({total_cnt})" if total_cnt else "全部编排规则"
+        labels = [all_label]
+        mapping: dict[str, str] = {all_label: ""}
+        cur_label = all_label
+        for g in self.pattern_groups:
+            pk = str(g.get("pattern_key") or "").strip()
+            if not pk:
+                continue
+            pname = str(g.get("pattern_name") or pk)
+            cnt = int(g.get("count") or 0)
+            lb = f"{pname} ({cnt})"
+            # 防止重名冲突
+            if lb in mapping:
+                lb = f"{pname} [{pk[:6]}] ({cnt})"
+            labels.append(lb)
+            mapping[lb] = pk
+            if pk == self.pattern_key_filter:
+                cur_label = lb
+        self._pattern_label_to_key = mapping
+        self.pattern_combo["values"] = labels
+        self.pattern_var.set(cur_label)
+        if self.pattern_key_filter and cur_label == all_label:
+            self.pattern_key_filter = ""
+
     def refresh_and_flush(self) -> None:
         self.flush_pending()
         try:
-            code, resp = _http_json("GET", f"{self.api_base}/api/pse/v1/reviews?group=today&limit=50")
+            params: dict[str, Any] = {"group": "today", "limit": 200}
+            if self.pattern_key_filter:
+                params["pattern_key"] = self.pattern_key_filter
+            qs = urllib.parse.urlencode(params)
+            code, resp = self._api("GET", f"/api/pse/v1/reviews?{qs}")
             if code != 200 or not resp.get("success"):
                 self.status_label.config(text="同步异常", fg=THEME["err"])
                 return
             data = resp["data"]
+            self._update_pattern_combo(list(data.get("pattern_groups") or []))
             items = data.get("items") or []
+            pending_items = [t for t in items if t.get("state") == "pending"]
             resume_id = data.get("resume_task_id")
-            self.current_task = next((t for t in items if t["task_id"] == resume_id), items[0] if items else None)
+            if self.pattern_key_filter:
+                self.current_task = pending_items[0] if pending_items else (items[0] if items else None)
+            else:
+                self.current_task = next(
+                    (t for t in items if t["task_id"] == resume_id),
+                    pending_items[0] if pending_items else (items[0] if items else None),
+                )
             counts = data.get("counts") or {}
-            done = int(counts.get("rated") or 0) + int(counts.get("skipped") or 0)
-            total = int(counts.get("total") or 0)
+            if self.pattern_key_filter:
+                done = sum(1 for t in items if t.get("state") in ("rated", "skipped"))
+                total = int(data.get("total") or len(items))
+            else:
+                done = int(counts.get("rated") or 0) + int(counts.get("skipped") or 0)
+                total = int(counts.get("total") or 0)
             pending_offline = self.queue.count()
             self.status_label.config(
                 text=f"未同步:{pending_offline}" if pending_offline else "已连接",
@@ -866,12 +964,13 @@ class PseMiniWindow:
                 self.note_target_prev_btn.config(state=tk.NORMAL, text=f"上一只 {prev_pure}")
             else:
                 self.note_target_prev_btn.config(state=tk.DISABLED, text="上一只补注")
-        except Exception:
+        except Exception as ex:
             self.status_label.config(text="离线", fg=THEME["err"])
+            self._set_notice(f"连接失败：{ex}", THEME["err"])
 
     def _fetch_current_followups(self, task_id: str) -> None:
         try:
-            code, resp = _http_json("GET", f"{self.api_base}/api/pse/v1/reviews/{task_id}")
+            code, resp = self._api("GET", f"/api/pse/v1/reviews/{task_id}")
             if code == 200 and resp.get("success"):
                 self.current_followups = list(resp["data"].get("followups") or [])
                 if self.active_drawer == "schedule":
@@ -889,7 +988,7 @@ class PseMiniWindow:
             task_id = item["task_id"]
             body = item["body"]
             try:
-                status, resp = _http_json("POST", f"{self.api_base}/api/pse/v1/reviews/{task_id}/actions", body)
+                status, resp = self._api("POST", f"/api/pse/v1/reviews/{task_id}/actions", body)
                 if status == 200 and resp.get("success"):
                     continue
                 if status == 409:
@@ -915,7 +1014,7 @@ class PseMiniWindow:
             **extra,
         }
         try:
-            status, resp = _http_json("POST", f"{self.api_base}/api/pse/v1/reviews/{t['task_id']}/actions", body)
+            status, resp = self._api("POST", f"/api/pse/v1/reviews/{t['task_id']}/actions", body)
             if status == 200 and resp.get("success"):
                 self.last_action = {
                     "task_id": t["task_id"],
@@ -947,7 +1046,7 @@ class PseMiniWindow:
         if not self.last_action:
             return
         try:
-            code, resp = _http_json("GET", f"{self.api_base}/api/pse/v1/reviews/{self.last_action['task_id']}")
+            code, resp = self._api("GET", f"/api/pse/v1/reviews/{self.last_action['task_id']}")
             if code == 200 and resp.get("success"):
                 self.submit_action(
                     {"action": "undo", "revision_id": self.last_action["revision_id"]},
@@ -962,7 +1061,7 @@ class PseMiniWindow:
             return
         if self.note_target == "previous" and self.last_action:
             try:
-                code, resp = _http_json("GET", f"{self.api_base}/api/pse/v1/reviews/{self.last_action['task_id']}")
+                code, resp = self._api("GET", f"/api/pse/v1/reviews/{self.last_action['task_id']}")
                 if code == 200 and resp.get("success"):
                     self.submit_action({"action": "annotate", "note": note}, target_task=resp["data"]["task"])
                     self._set_notice(f"已为上一只 {digits_only_code(self.last_action['code'])} 补注")

@@ -1178,6 +1178,7 @@ def run_gui(cfg: dict) -> int:
                 top,
                 api_base=str(cfg_ref["cfg"].get("api_base") or "http://127.0.0.1:8000"),
                 on_sync_review_blocks=lambda: run_manual("review"),
+                ssl_verify=bool(cfg_ref["cfg"].get("ssl_verify", True)),
             )
             state["review_win"] = top
             append_status("已打开 PSE 复盘小窗（置顶）")

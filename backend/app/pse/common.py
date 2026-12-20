@@ -12,11 +12,13 @@ from typing import Any
 from backend.app.core.timeutil import isoformat_beijing
 
 SCOPE_DAILY_MARKET_V1 = "daily_market_v1"
+SCOPE_DAILY_MARKET_EW1_V1 = "daily_market_ew1_v1"
+DEFAULT_FORMAL_SCOPE = SCOPE_DAILY_MARKET_EW1_V1
 SCOPE_RESEARCH_PREFIX = "research_"
 DEFAULT_OWNER = "local"
 DEFAULT_PERIOD = "daily"
 DEFAULT_WINDOW_BARS = 60
-DEFAULT_END_WITHIN = 3
+DEFAULT_END_WITHIN = 1
 SCHEMA_VERSION = 1
 
 VALID_ORIGINS = frozenset({"daemon", "web_sync", "manual"})
