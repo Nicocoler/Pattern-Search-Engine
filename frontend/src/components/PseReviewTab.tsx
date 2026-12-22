@@ -635,13 +635,25 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
           <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
             {!currentTask ? (
               <div style={{ padding: 40, textAlign: 'center', opacity: 0.8, borderRadius: 8, background: 'rgba(15,23,42,0.4)' }}>
-                {doneCount > 0 && stats && doneCount === stats.total ? (
+                {doneCount > 0 && stats && doneCount === stats.total && queueTab !== 'done' ? (
                   <div>
                     <CheckCircle2 size={28} style={{ color: '#10b981', marginBottom: 8 }} />
                     <div>今日复盘已全部完成，可切到「统计报告」查看结果或回看「已处理」。</div>
                   </div>
-                ) : (
+                ) : !stats || stats.total === 0 ? (
                   '暂无待复盘任务（开启 PSE_PUBLICATION_ENABLED 并完成一次日线同步扫描后会自动生成）。'
+                ) : (
+                  `当前「${
+                    queueTab === 'new'
+                      ? '新增'
+                      : queueTab === 'followup'
+                        ? '到期复看'
+                        : queueTab === 'backlog'
+                          ? '历史未完成'
+                          : queueTab === 'done'
+                            ? '已处理'
+                            : '全部'
+                  }」队列暂无任务。`
                 )}
               </div>
             ) : (

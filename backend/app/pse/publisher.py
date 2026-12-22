@@ -36,6 +36,8 @@ from backend.app.pse.common import (
     scope_lock_key,
 )
 
+from backend.app.pse.followups import dispatch_due_followups
+
 logger = logging.getLogger("PsePublisher")
 
 
@@ -408,8 +410,15 @@ def publish_scan_run(
             if inject_fault:
                 inject_fault("after_publication")
 
-            # 同步每日复盘任务（M1-09）
+            # 同步每日复盘任务（M1-09）与到期复看派发（M2-06）
             task_summary = {"add": 0, "rebind": 0, "withdraw": 0, "restore": 0, "keep": 0}
+            followup_summary: dict[str, Any] = {
+                "target_date": trade_date.isoformat(),
+                "emitted": 0,
+                "merged": 0,
+                "skipped_processed": 0,
+                "deferred": [],
+            }
             if sync_tasks:
                 task_summary = _apply_task_reconciliation(
                     cur,
@@ -417,6 +426,19 @@ def publish_scan_run(
                     target_date=trade_date,
                     saved_candidates=saved_candidates,
                 )
+                cur.execute(
+                    """
+                    SELECT to_regclass('public.pse_review_tasks') AS tasks_reg,
+                           to_regclass('public.pse_review_followups') AS followups_reg;
+                    """
+                )
+                regs = cur.fetchone()
+                if regs and regs.get("tasks_reg") and regs.get("followups_reg"):
+                    followup_summary = dispatch_due_followups(
+                        trade_date,
+                        owner=owner,
+                        conn=conn,
+                    )
 
             counts = dict(run_dict.get("counts") or {})
             counts.update(integrity_counts)
@@ -454,6 +476,7 @@ def publish_scan_run(
                 "counts": counts,
                 "exited_codes": classified["exited_codes"],
                 "tasks": task_summary,
+                "followups": followup_summary,
             }
 
         conn.commit()
