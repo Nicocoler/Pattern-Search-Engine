@@ -142,9 +142,13 @@ class PseMiniWindow:
         self.tdx_status = "idle"  # idle | switching | confirmed | mismatch | manual_confirm | not_found
         self.tdx_observed_name: str | None = None
         self.pattern_key_filter: str = ""
+        self.source_filter: str = ""
+        self._cached_all_total: int = 0
+        self._cached_followup_count: int = 0
+        self._cached_pattern_groups: list[dict[str, Any]] = []
         self.pattern_groups: list[dict[str, Any]] = []
-        self._pattern_label_to_key: dict[str, str] = {}
-        self.pattern_var = tk.StringVar(master=root, value="全部编排规则")
+        self._pattern_label_to_filter: dict[str, tuple[str, str]] = {}
+        self.pattern_var = tk.StringVar(master=root, value="全部任务")
 
         root.title("PSE 复盘小窗")
         root.attributes("-topmost", True)
@@ -879,21 +883,37 @@ class PseMiniWindow:
 
     def _on_pattern_selected(self, _event=None) -> None:
         label = self.pattern_var.get()
-        new_key = self._pattern_label_to_key.get(label, "")
-        if new_key == self.pattern_key_filter:
+        new_source, new_key = self._pattern_label_to_filter.get(label, ("", ""))
+        if new_source == self.source_filter and new_key == self.pattern_key_filter:
             return
+        self.source_filter = new_source
         self.pattern_key_filter = new_key
         self.refresh_and_flush()
         if self.tdx_link_enabled.get() and self.current_task:
             self.jump_current_to_tdx()
 
-    def _update_pattern_combo(self, groups: list[dict[str, Any]]) -> None:
+    def _update_pattern_combo(
+        self,
+        groups: list[dict[str, Any]],
+        *,
+        all_total: int = 0,
+        followup_count: int = 0,
+    ) -> None:
         self.pattern_groups = list(groups or [])
-        total_cnt = sum(int(g.get("count") or 0) for g in self.pattern_groups)
-        all_label = f"全部编排规则 ({total_cnt})" if total_cnt else "全部编排规则"
+        fallback_total = sum(int(g.get("count") or 0) for g in self.pattern_groups)
+        total_cnt = all_total if all_total > 0 else fallback_total
+        all_label = f"全部任务 ({total_cnt})" if total_cnt else "全部任务"
         labels = [all_label]
-        mapping: dict[str, str] = {all_label: ""}
+        mapping: dict[str, tuple[str, str]] = {all_label: ("", "")}
         cur_label = all_label
+
+        if followup_count > 0 or self.source_filter == "followup":
+            fu_label = f"到期复看 ({followup_count})"
+            labels.append(fu_label)
+            mapping[fu_label] = ("followup", "")
+            if self.source_filter == "followup":
+                cur_label = fu_label
+
         for g in self.pattern_groups:
             pk = str(g.get("pattern_key") or "").strip()
             if not pk:
@@ -905,19 +925,23 @@ class PseMiniWindow:
             if lb in mapping:
                 lb = f"{pname} [{pk[:6]}] ({cnt})"
             labels.append(lb)
-            mapping[lb] = pk
-            if pk == self.pattern_key_filter:
+            mapping[lb] = ("", pk)
+            if not self.source_filter and pk == self.pattern_key_filter:
                 cur_label = lb
-        self._pattern_label_to_key = mapping
+
+        self._pattern_label_to_filter = mapping
         self.pattern_combo["values"] = labels
         self.pattern_var.set(cur_label)
-        if self.pattern_key_filter and cur_label == all_label:
+        if (self.pattern_key_filter or self.source_filter) and cur_label == all_label:
             self.pattern_key_filter = ""
+            self.source_filter = ""
 
     def refresh_and_flush(self) -> None:
         self.flush_pending()
         try:
             params: dict[str, Any] = {"group": "today", "limit": 200}
+            if self.source_filter:
+                params["source"] = self.source_filter
             if self.pattern_key_filter:
                 params["pattern_key"] = self.pattern_key_filter
             qs = urllib.parse.urlencode(params)
@@ -926,19 +950,41 @@ class PseMiniWindow:
                 self.status_label.config(text="同步异常", fg=THEME["err"])
                 return
             data = resp["data"]
-            self._update_pattern_combo(list(data.get("pattern_groups") or []))
             items = data.get("items") or []
+            counts = data.get("counts") or {}
+            is_filtered = bool(self.pattern_key_filter or self.source_filter)
+
+            raw_groups = list(data.get("pattern_groups") or [])
+            if not self.source_filter:
+                self._cached_pattern_groups = raw_groups
+            if not is_filtered:
+                self._cached_all_total = int(counts.get("total") or len(items))
+                self._cached_followup_count = sum(
+                    1 for t in items if "followup" in (t.get("sources") or [])
+                )
+            elif self.source_filter == "followup":
+                self._cached_followup_count = int(data.get("total") or len(items))
+                if int(counts.get("total") or 0) > 0:
+                    self._cached_all_total = int(counts.get("total") or 0)
+            elif int(counts.get("total") or 0) > 0:
+                self._cached_all_total = int(counts.get("total") or 0)
+
+            self._update_pattern_combo(
+                self._cached_pattern_groups if self.source_filter else raw_groups,
+                all_total=self._cached_all_total,
+                followup_count=self._cached_followup_count,
+            )
+
             pending_items = [t for t in items if t.get("state") == "pending"]
             resume_id = data.get("resume_task_id")
-            if self.pattern_key_filter:
+            if is_filtered:
                 self.current_task = pending_items[0] if pending_items else (items[0] if items else None)
             else:
                 self.current_task = next(
                     (t for t in items if t["task_id"] == resume_id),
                     pending_items[0] if pending_items else (items[0] if items else None),
                 )
-            counts = data.get("counts") or {}
-            if self.pattern_key_filter:
+            if is_filtered:
                 done = sum(1 for t in items if t.get("state") in ("rated", "skipped"))
                 total = int(data.get("total") or len(items))
             else:
