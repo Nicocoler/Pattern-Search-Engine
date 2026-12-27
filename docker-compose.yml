@@ -10,10 +10,12 @@ services:
       - .env
     environment:
       TZ: Asia/Shanghai
+      PSE_ATTACHMENT_DIR: /app/data/pse_attachments
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
       - ./logs:/app/logs
+      - ./data/pse_attachments:/app/data/pse_attachments
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:

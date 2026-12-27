@@ -7,7 +7,7 @@ import unittest
 from fastapi.testclient import TestClient
 import psycopg2
 
-from backend.app.core.config import settings
+from tests.pse_test_db import apply_legacy_init_sql, isolated_test_db
 from backend.app.main import app
 
 class TestAPIEndpoints(unittest.TestCase):
@@ -17,7 +17,12 @@ class TestAPIEndpoints(unittest.TestCase):
         初始化 FastAPI 测试客户端，并注入所需的基本面股票。
         """
         self.client = TestClient(app)
-        self.db_url = settings.DATABASE_URL
+        self.db_url, _ = self.enterContext(isolated_test_db("legacy_api"))
+        conn = psycopg2.connect(self.db_url)
+        try:
+            apply_legacy_init_sql(conn)
+        finally:
+            conn.close()
         
         # 确保 stocks 表中有万科A和贵州茅台（含拼音首字母，供搜索用例）
         from backend.app.core.pinyin_abbr import ensure_stocks_pinyin_column, name_to_pinyin_abbr

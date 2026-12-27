@@ -110,12 +110,14 @@ export default function KlineBollSubpaneChart({
   height = 520,
   highlightStart,
   highlightEnd,
+  zoomGroup,
 }: {
   bars: KlineSubpaneBar[];
   period?: string;
   height?: number;
   highlightStart?: string;
   highlightEnd?: string;
+  zoomGroup?: string;
 }) {
   const chartRef = useRef<InstanceType<typeof ReactECharts> | null>(null);
   const idxRef = useRef<number | null>(null);
@@ -562,6 +564,7 @@ export default function KlineBollSubpaneChart({
     >
       <ReactECharts
         ref={chartRef}
+        onChartReady={(chart: { group?: string }) => { if (zoomGroup) chart.group = zoomGroup; }}
         option={option}
         onEvents={onEvents}
         style={{ height, width: '100%' }}

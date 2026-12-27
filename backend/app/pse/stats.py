@@ -120,11 +120,11 @@ def compute_daily_stats(
                 FROM pse_scan_candidates c
                 LEFT JOIN pse_review_samples s
                     ON s.candidate_id = c.id AND s.owner = %s AND s.state = 'active' AND s.origin <> 'manual_history'
-                LEFT JOIN pse_review_tasks t ON t.id = s.task_id
+                LEFT JOIN pse_review_tasks t ON t.candidate_id = c.id AND t.owner = %s
                 WHERE c.run_id = %s AND c.rank_new IS NOT NULL
                 ORDER BY c.rank_new ASC;
                 """,
-                (owner, resolved_run_id),
+                (owner, owner, resolved_run_id),
             )
         else:
             cur.execute(
@@ -133,11 +133,11 @@ def compute_daily_stats(
                 FROM pse_scan_candidates c
                 LEFT JOIN pse_review_samples s
                     ON s.candidate_id = c.id AND s.owner = %s AND s.state = 'active' AND s.origin <> 'manual_history'
-                LEFT JOIN pse_review_tasks t ON t.id = s.task_id
+                LEFT JOIN pse_review_tasks t ON t.candidate_id = c.id AND t.owner = %s
                 WHERE c.run_id = %s
                 ORDER BY c.rank_all ASC;
                 """,
-                (owner, resolved_run_id),
+                (owner, owner, resolved_run_id),
             )
 
         rows = [dict(r) for r in cur.fetchall()]

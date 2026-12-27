@@ -227,8 +227,9 @@ def _pattern_from_row(row: dict) -> dict[str, Any]:
     }
 
 
-def get_settings() -> dict[str, Any]:
-    ensure_pattern_tables()
+def get_settings(*, read_only: bool = False) -> dict[str, Any]:
+    if not read_only:
+        ensure_pattern_tables()
     with db.db_cursor(dict_cursor=True) as (conn, cur):
         cur.execute(
             "SELECT zone_thresholds, denoise_min_len, updated_at FROM boll_pattern_settings WHERE id = 1;"
@@ -240,7 +241,8 @@ def get_settings() -> dict[str, Any]:
             "zone_thresholds": dict(DEFAULT_ZONE_THRESHOLDS),
             "denoise_min_len": 0,
         }
-        update_settings(settings["zone_thresholds"], settings["denoise_min_len"])
+        if not read_only:
+            update_settings(settings["zone_thresholds"], settings["denoise_min_len"])
         return {**settings, "updated_at": None}
     return {
         "zone_thresholds": normalize_zone_thresholds(row["zone_thresholds"]),
@@ -293,21 +295,29 @@ def update_settings(
     return get_settings()
 
 
-def list_patterns(include_disabled: bool = True) -> list[dict[str, Any]]:
-    ensure_pattern_tables()
+def list_patterns(include_disabled: bool = True, *, read_only: bool = False) -> list[dict[str, Any]]:
+    if not read_only:
+        ensure_pattern_tables()
     sql = """
         SELECT id, name, regex, min_total_days, enabled, period,
                zone_thresholds, denoise_min_len, edges, indicators,
                sort_order, created_at, updated_at
         FROM boll_patterns
     """
+    if read_only:
+        # 旧库可能还没有 sort_order 等扩展列。只读研究不能触发表迁移。
+        sql = "SELECT * FROM boll_patterns"
     if not include_disabled:
         sql += " WHERE enabled = TRUE"
-    sql += " ORDER BY sort_order ASC, id ASC;"
+    if not read_only:
+        sql += " ORDER BY sort_order ASC, id ASC;"
     with db.db_cursor(dict_cursor=True) as (conn, cur):
         cur.execute(sql)
         rows = cur.fetchall()
-    return [_pattern_from_row(dict(r)) for r in rows]
+    patterns = [_pattern_from_row(dict(r)) for r in rows]
+    if read_only:
+        patterns.sort(key=lambda p: (p["sort_order"], p["id"]))
+    return patterns
 
 
 def get_pattern(pattern_id: str) -> dict[str, Any] | None:
@@ -584,9 +594,9 @@ def effective_config(pattern: dict[str, Any], settings: dict[str, Any] | None = 
     }
 
 
-def list_enabled_effective(period: str | None = None) -> list[dict[str, Any]]:
-    settings = get_settings()
-    patterns = list_patterns(include_disabled=False)
+def list_enabled_effective(period: str | None = None, *, read_only: bool = False) -> list[dict[str, Any]]:
+    settings = get_settings(read_only=read_only)
+    patterns = list_patterns(include_disabled=False, read_only=read_only)
     want = normalize_bar_period(period) if period is not None else None
     out = []
     for p in patterns:

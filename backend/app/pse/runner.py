@@ -8,20 +8,14 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date
 from typing import Any, Callable, Sequence
 
 from psycopg2.extras import Json
 import pandas as pd
 
-from backend.app.boll_pattern.edges import apply_edge_filter_to_matches
-from backend.app.boll_pattern.indicators import apply_indicator_filter_to_matches
-from backend.app.boll_pattern.matcher import find_patterns_with_dates
 from backend.app.boll_pattern.repository import normalize_bar_period
 from backend.app.boll_pattern.scanner import BollPatternScanner
-from backend.app.boll_pattern.scoring import score_match_detail_from_window
-from backend.app.boll_pattern.zone import apply_denoise_to_states, state_string, zones_from_series
-from backend.app.chart_subpane import apply_kdj
 from backend.app.core import db
 from backend.app.core.config import settings
 from backend.app.core.timeutil import today_beijing
@@ -36,33 +30,22 @@ from backend.app.pse.common import (
     make_auto_request_id,
 )
 from backend.app.pse.evidence import build_evidence_payload_from_frame, save_market_evidence
+from backend.app.pse.matching import match_window
 from backend.app.pse.members import upsert_raw_matches, upsert_scan_members
 from backend.app.pse.publisher import publish_scan_run
 from backend.app.pse.runs import create_or_get_scan_run, get_scan_run, transition_run_status
+from backend.app.pse.trading_days import known_day, sessions_through
 from backend.app.pse.snapshots import save_pattern_snapshots
 
 logger = logging.getLogger("PseRunner")
 
 
 def load_trading_calendar_as_of(trade_date: date, *, limit: int = 120) -> list[date]:
-    """从 daily_bars 读取截至 trade_date 的全市场交易日历（升序）。"""
-    with db.db_cursor(dict_cursor=True) as (_conn, cur):
-        cur.execute(
-            """
-            SELECT DISTINCT date FROM daily_bars
-            WHERE date <= %s
-            ORDER BY date DESC
-            LIMIT %s;
-            """,
-            (trade_date, int(limit)),
-        )
-        rows = cur.fetchall()
-    dates = [
-        r["date"] if isinstance(r["date"], date) else datetime.strptime(str(r["date"]), "%Y-%m-%d").date()
-        for r in rows
-    ]
-    dates.sort()
-    return dates
+    """未覆盖时仅用当日校验近端命中，缺少前一交易日会被标为 gap。"""
+    if not known_day(trade_date):
+        logger.warning("日历未覆盖 %s，请更新 exchange-calendars", trade_date)
+        return [trade_date]
+    return sessions_through(trade_date, limit)
 
 
 def _load_daily_raw_bars_as_of(code: str, as_of: date, lookback_calendar_days: int = 320) -> pd.DataFrame:
@@ -204,7 +187,6 @@ def execute_scan_run(
 
         min_bars = 25 if period == "daily" else 22
         need_lookback = max(window_bars + CHART_WARMUP_BARS, 120 if period != "daily" else window_bars + CHART_WARMUP_BARS)
-        need_kdj = any(bool(p.get("indicators")) for p in patterns)
 
         member_rows: list[dict[str, Any]] = []
         raw_matches_by_code: dict[str, list[dict[str, Any]]] = {}
@@ -235,6 +217,10 @@ def execute_scan_run(
                     period=period,  # type: ignore[arg-type]
                     lookback_bars=need_lookback,
                 )
+                if purpose == "formal" and (
+                    df_full is None or df_full.empty or str(df_full["date"].iloc[-1])[:10] != trade_date.isoformat()
+                ):
+                    raise InvalidInputError("非停牌池成员缺少截止日行情")
                 if df_full is None or df_full.empty:
                     member_rows.append({"code": code, "name": name, "outcome": "skipped", "reason": "无历史行情数据"})
                     skip_count += 1
@@ -249,60 +235,7 @@ def execute_scan_run(
                     skip_count += 1
                     continue
 
-                if need_kdj:
-                    apply_kdj(df_full)
-
-                win = df_full.tail(window_bars).copy().reset_index(drop=True)
-                if win.empty:
-                    member_rows.append({"code": code, "name": name, "outcome": "skipped", "reason": "窗口切片为空"})
-                    skip_count += 1
-                    continue
-
-                dates = list(win["date"].tolist())
-                closes = [float(x) for x in win["close"].tolist()]
-                ks = list(win["k"].tolist()) if "k" in win.columns else []
-                ds = list(win["d"].tolist()) if "d" in win.columns else []
-                js = list(win["j"].tolist()) if "j" in win.columns else []
-                pct_series = win["pct_b"]
-
-                all_hits: list[dict[str, Any]] = []
-                for pat in patterns:
-                    if normalize_bar_period(pat.get("period"), default="daily") != period:
-                        continue
-                    raw_zones = zones_from_series(pct_series, pat["zone_thresholds"])
-                    match_zones = apply_denoise_to_states(raw_zones, int(pat["denoise_min_len"]))
-                    s = state_string(match_zones)
-                    hits = find_patterns_with_dates(s, dates, [pat])
-                    edges = pat.get("edges") or []
-                    if period == "daily" and edges:
-                        hits = apply_edge_filter_to_matches(
-                            hits, code=code, raw_zones=raw_zones, closes=closes, dates=dates, edges=edges,
-                        )
-                    else:
-                        for m in hits:
-                            m.setdefault("edge_hits", [])
-                    indicators = pat.get("indicators") or []
-                    if indicators:
-                        if not ks or len(ks) != len(dates):
-                            hits = []
-                        else:
-                            hits = apply_indicator_filter_to_matches(
-                                hits, ks=ks, ds=ds, js=js, dates=dates, indicators=indicators,
-                            )
-                    else:
-                        for m in hits:
-                            m.setdefault("indicator_hits", [])
-                    for m in hits:
-                        try:
-                            detail = score_match_detail_from_window(
-                                m, win, df_full, zones_override=match_zones, zone_thresholds=pat["zone_thresholds"],
-                            )
-                            m["score"] = float(detail["score"])
-                            m["score_detail"] = {k: v for k, v in detail.items() if k != "score"}
-                        except Exception:
-                            m["score"] = None
-                            m["score_detail"] = {}
-                        all_hits.append(m)
+                all_hits = match_window(code, df_full, patterns, period=period, window_bars=window_bars)
 
                 # 为有命中的股票保存不可变冻结证据切片（严格 <= trade_date）
                 if all_hits:

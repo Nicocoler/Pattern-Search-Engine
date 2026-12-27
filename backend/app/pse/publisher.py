@@ -36,6 +36,7 @@ from backend.app.pse.common import (
     scope_lock_key,
 )
 
+from backend.app.pse.runs import validate_formal_date, validate_formal_params
 from backend.app.pse.followups import dispatch_due_followups
 
 logger = logging.getLogger("PsePublisher")
@@ -238,6 +239,9 @@ def publish_scan_run(
             # 按 scope 串行化发布事务
             cur.execute("SELECT pg_advisory_xact_lock(%s);", (scope_lock_key(scope),))
 
+            validate_formal_params(scope, run_dict["period"], run_dict["window_bars"],
+                                   run_dict["end_within"], (run_dict["config"] or {}).get("codes"))
+            validate_formal_date(cur, trade_date)
             # 校验完整性
             integrity_counts = _check_run_integrity(cur, run_dict)
 

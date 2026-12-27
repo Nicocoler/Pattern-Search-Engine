@@ -447,7 +447,7 @@ def get_sync_status():
     返回最近一次同步的开始/结束时间、耗时、状态，以及数据库实际最新日K日期。
     """
     try:
-        from datetime import date, timedelta
+        from datetime import date
         from psycopg2 import sql
         with db.db_conn() as conn:
             cursor = conn.cursor()
@@ -470,13 +470,8 @@ def get_sync_status():
                 max_row = cursor.fetchone()
                 max_bar_date = max_row[0].strftime("%Y-%m-%d") if max_row and max_row[0] else "N/A"
 
-                today = today_beijing()
-                weekday = today.weekday()
-                expected_latest = today
-                if weekday == 5:
-                    expected_latest = today - timedelta(days=1)
-                elif weekday == 6:
-                    expected_latest = today - timedelta(days=2)
+                from backend.app.pse.trading_days import expected_latest as expected_market_date
+                expected_latest = expected_market_date(today_beijing())
 
                 data_is_fresh = (
                     isinstance(max_bar_date, str) and
@@ -652,7 +647,6 @@ def _trigger_post_sync_boll_scan(window_days: int = 60) -> None:
             run_post_sync_pse_scan(
                 sync_event_id=f"daily_sync:{sync_event_id}",
                 origin="web_sync",
-                window_days=window_days,
             )
     except Exception as ex:
         logger.error("同步下游布林编排扫描异常: %s", ex)

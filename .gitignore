@@ -63,8 +63,8 @@ venv/
 ENV/
 env.bak/
 venv.bak/
-tests
-docs/adr
+/data/pse_attachments/
+/backups/
 
 # PyCharm / IntelliJ settings
 .idea/

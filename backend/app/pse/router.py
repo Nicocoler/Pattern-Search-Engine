@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from backend.app.core import db
 from backend.app.core.config import settings
 from backend.app.core.timeutil import today_beijing
+from backend.app.pse import research, experiment
 from backend.app.pse.common import (
     DEFAULT_END_WITHIN,
     DEFAULT_FORMAL_SCOPE,
@@ -305,6 +306,7 @@ def get_reviews(
     source: str | None = Query(default=None),
     pattern_key: str | None = Query(default=None),
     group: str = Query(default="today"),
+    pending_first: bool = Query(default=False),
     limit: int = Query(default=50),
     offset: int = Query(default=0),
 ):
@@ -316,6 +318,7 @@ def get_reviews(
                 source=source,
                 pattern_key=pattern_key,
                 group=group,
+                pending_first=pending_first,
                 limit=limit,
                 offset=offset,
             )
@@ -766,3 +769,59 @@ def read_sample_bars(
         return _ok(get_sample_bars(sid, period=period, view=view))
     except PseError as ex:
         return _err(ex)
+
+
+class ResearchSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ids: list[str] = Field(min_length=1, max_length=40)
+
+
+class ResearchExport(ResearchSelection):
+    period: Literal["daily", "weekly", "monthly"] = "daily"
+
+
+class ResearchExperiment(ResearchSelection):
+    key: str
+    digest: str | None = None
+    regex: str | None = Field(default=None, max_length=120)
+    min_total_days: int | None = Field(default=None, ge=0, le=60)
+    denoise_min_len: int | None = Field(default=None, ge=0, le=60)
+
+
+def _research_response(fn, **kwargs):
+    try:
+        return _ok(fn(**kwargs))
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.get("/research")
+def research_index(start: str = "", end: str = "", stock: str = "", origin: str = "",
+                   grade: str = "", pattern: str = "", digest: str = "",
+                   limit: int = Query(40, ge=1, le=100), offset: int = Query(0, ge=0)):
+    return _research_response(research.search_samples, start=start, end=end, stock=stock,
+                              origin=origin, grade=grade, pattern=pattern, digest=digest,
+                              limit=limit, offset=offset)
+
+
+@router.get("/research/quality")
+def research_quality(day: str = ""):
+    try:
+        return _ok(research.daily_quality(parse_date_strict(day) if day else None))
+    except PseError as ex:
+        return _err(ex)
+
+
+@router.get("/research/rules")
+def research_rules():
+    return _research_response(experiment.rules)
+
+
+@router.post("/research/export")
+def research_export(body: ResearchExport):
+    return _research_response(research.export_samples, **body.model_dump())
+
+
+@router.post("/research/experiment")
+def research_experiment(body: ResearchExperiment):
+    return _research_response(experiment.experiment, **body.model_dump())

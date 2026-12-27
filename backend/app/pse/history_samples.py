@@ -22,26 +22,25 @@ from typing import Any, Sequence
 import pandas as pd
 from psycopg2.extras import Json
 
-from backend.app.boll_pattern.edges import apply_edge_filter_to_matches
-from backend.app.boll_pattern.indicators import apply_indicator_filter_to_matches
-from backend.app.boll_pattern.matcher import find_patterns_with_dates
 from backend.app.boll_pattern.pct_b import calc_pct_b
 from backend.app.boll_pattern.repository import normalize_bar_period
-from backend.app.boll_pattern.scanner import BollPatternScanner
-from backend.app.boll_pattern.scoring import score_match_detail_from_window
-from backend.app.boll_pattern.zone import apply_denoise_to_states, state_string, zones_from_series
-from backend.app.chart_subpane import apply_chart_subpanes, apply_kdj
+from backend.app.boll_pattern.repository import list_enabled_effective
+from backend.app.chart_subpane import apply_chart_subpanes
 from backend.app.core import db
 from backend.app.core.timeutil import isoformat_beijing
 from backend.app.indicator_engine.engine import apply_boll
 from backend.app.market_pipeline import CHART_WARMUP_BARS, aggregate_ohlcv, prepare_scan_bars
 from backend.app.pse.common import (
     DEFAULT_OWNER,
+    canonical_sha256,
     InvalidInputError,
     NotFoundError,
     make_id_str,
     parse_date_strict,
 )
+from backend.app.pse.matching import match_window
+from backend.app.pse.snapshots import build_pattern_snapshot_definition
+from backend.app.pse.trading_days import known_day, sessions_between
 from backend.app.pse.review_constants import VALID_GRADES, VALID_SAMPLE_STATES
 
 VALID_INTERVAL_KINDS = frozenset({"visible", "focus", "ideal"})
@@ -319,7 +318,7 @@ def delete_history_sample(sample_id: int, *, owner: str = DEFAULT_OWNER) -> bool
     root = attachment_root()
     for rel in rel_paths:
         full_path = (root / rel).resolve()
-        if str(full_path).startswith(str(root)) and full_path.is_file():
+        if full_path.is_relative_to(root) and full_path.is_file():
             try:
                 full_path.unlink()
             except Exception:
@@ -460,7 +459,7 @@ def save_sample_attachment(
 
     root = attachment_root()
     full_path = (root / rel_path).resolve()
-    if not str(full_path).startswith(str(root)):
+    if not full_path.is_relative_to(root):
         raise InvalidInputError("非法附件路径")
 
     with db.db_cursor(dict_cursor=True) as (conn, cur):
@@ -513,7 +512,7 @@ def get_attachment_file(attachment_id: int, *, owner: str = DEFAULT_OWNER) -> tu
     r = dict(row)
     root = attachment_root()
     full_path = (root / r["storage_rel_path"]).resolve()
-    if not str(full_path).startswith(str(root)) or not full_path.is_file():
+    if not full_path.is_relative_to(root) or not full_path.is_file():
         raise NotFoundError("附件文件缺失")
     return full_path, _format_attachment_row(r)
 
@@ -531,7 +530,7 @@ def delete_attachment(attachment_id: int, *, owner: str = DEFAULT_OWNER) -> bool
         conn.commit()
     root = attachment_root()
     full_path = (root / rel_path).resolve()
-    if str(full_path).startswith(str(root)) and full_path.is_file():
+    if full_path.is_relative_to(root) and full_path.is_file():
         try:
             full_path.unlink()
         except Exception:
@@ -555,116 +554,74 @@ def replay_sample_against_current_rules(
     ideal_list = [i for i in detail["intervals"] if i["kind"] == "ideal"]
     focus_list = [i for i in detail["intervals"] if i["kind"] == "focus"]
 
-    if ideal_list:
-        start_d = date.fromisoformat(ideal_list[0]["start_date"])
-        end_d = date.fromisoformat(ideal_list[-1]["end_date"])
-        range_source = "ideal"
-    elif focus_list:
-        start_d = date.fromisoformat(focus_list[0]["start_date"])
-        end_d = date.fromisoformat(focus_list[-1]["end_date"])
-        range_source = "focus"
+    ranges = ideal_list or focus_list
+    if ranges:
+        periods = [(date.fromisoformat(i["start_date"]), date.fromisoformat(i["end_date"])) for i in ranges]
+        range_source = "ideal" if ideal_list else "focus"
     elif detail.get("as_of"):
-        d_as = date.fromisoformat(str(detail["as_of"])[:10])
-        start_d = d_as
-        end_d = d_as
+        cutoff = date.fromisoformat(str(detail["as_of"])[:10])
+        periods = [(cutoff, cutoff)]
         range_source = "as_of"
     else:
         raise InvalidInputError("样本缺少截止日与理想/重点区间，无法重放")
 
-    with db.db_cursor(dict_cursor=True) as (_conn, cur):
+    start_d = min(a for a, _ in periods)
+    end_d = max(b for _, b in periods)
+    # 过晚信号只检查用户指定的截止日以内，永不纳入理想区间覆盖率。
+    sample_cutoff = date.fromisoformat(str(detail["as_of"])[:10]) if detail.get("as_of") else end_d
+    if sample_cutoff < end_d:
+        raise InvalidInputError("重放区间超过样本截止日，请先核对日期")
+    # 合并重叠区间但不把两个独立理想区间之间的命中算作覆盖。
+    expected = {d for a, b in periods for d in sessions_between(a, b)}
+    reliable = known_day(start_d) and known_day(end_d)
+    with db.db_cursor(dict_cursor=True) as (_, cur):
         cur.execute(
-            """
-            SELECT DISTINCT date FROM daily_bars
-            WHERE code = %s AND date >= %s AND date <= %s
-            ORDER BY date ASC;
-            """,
-            (code, start_d, end_d),
+            "SELECT date FROM daily_bars WHERE code = %s AND date BETWEEN %s AND %s",
+            (code, start_d, sample_cutoff),
         )
-        trading_days = [r["date"] for r in cur.fetchall()]
+        available = {r["date"] for r in cur.fetchall()}
+    if not reliable:
+        expected.update(d for d in available if not known_day(d) and any(a <= d <= b for a, b in periods))
 
-    scanner = BollPatternScanner()
-    scanner.reload_config("daily")
-    patterns = list(scanner.enabled_patterns or [])
-    need_kdj = any(bool(p.get("indicators")) for p in patterns)
-
-    if not trading_days:
-        return {
-            "sample_id": detail["sample_id"],
-            "code": code,
-            "range_source": range_source,
-            "start_date": start_d.isoformat(),
-            "end_date": end_d.isoformat(),
-            "overall_status": "insufficient_data",
-            "pattern_count": len(patterns),
-            "days": [],
-        }
-
+    patterns = list_enabled_effective("daily", read_only=True)
+    definitions = [build_pattern_snapshot_definition(p, expected_period="daily") for p in patterns]
+    version = canonical_sha256(sorted(definitions, key=lambda p: p["pattern_key"]))
     days_out: list[dict[str, Any]] = []
-    any_covered = False
-    any_missed = False
-
-    for td in trading_days:
-        df_full = prepare_scan_bars(code, td, period="daily", lookback_bars=int(window_bars) + CHART_WARMUP_BARS)
-        if df_full is None or df_full.empty or len(df_full) < 25:
-            days_out.append({"date": td.isoformat(), "status": "insufficient_data", "hits": []})
+    first_hit = None
+    incomplete = not expected or not reliable or not patterns
+    late_hit = None
+    late_days = [d for d in sessions_between(end_d, sample_cutoff) if d > end_d]
+    for td in sorted(expected.union(late_days)):
+        late = td > end_d
+        if late and (first_hit or late_hit):
+            break
+        day = td.isoformat()
+        row = {"date": day, "status": "insufficient_data", "hits": [], "earlier_hits": []}
+        if not late:
+            days_out.append(row)
+        if td not in available or not patterns:
+            if not late:
+                incomplete = True
             continue
-
-        if need_kdj:
-            apply_kdj(df_full)
-        win = df_full.tail(int(window_bars)).copy().reset_index(drop=True)
-        dates = list(win["date"].tolist())
-        closes = [float(x) for x in win["close"].tolist()]
-        ks = list(win["k"].tolist()) if "k" in win.columns else []
-        ds = list(win["d"].tolist()) if "d" in win.columns else []
-        js = list(win["j"].tolist()) if "j" in win.columns else []
-        pct_series = win["pct_b"]
-
-        hits_today: list[dict[str, Any]] = []
-        for pat in patterns:
-            if normalize_bar_period(pat.get("period"), default="daily") != "daily":
-                continue
-            raw_zones = zones_from_series(pct_series, pat["zone_thresholds"])
-            match_zones = apply_denoise_to_states(raw_zones, int(pat["denoise_min_len"]))
-            s = state_string(match_zones)
-            hits = find_patterns_with_dates(s, dates, [pat])
-            edges = pat.get("edges") or []
-            if edges:
-                hits = apply_edge_filter_to_matches(hits, code=code, raw_zones=raw_zones, closes=closes, dates=dates, edges=edges)
-            indicators = pat.get("indicators") or []
-            if indicators:
-                if not ks or len(ks) != len(dates):
-                    hits = []
-                else:
-                    hits = apply_indicator_filter_to_matches(hits, ks=ks, ds=ds, js=js, dates=dates, indicators=indicators)
-            for m in hits:
-                score = None
-                try:
-                    sc = score_match_detail_from_window(m, win, df_full, zones_override=match_zones, zone_thresholds=pat["zone_thresholds"])
-                    score = float(sc["score"])
-                except Exception:
-                    score = None
-                hits_today.append({
-                    "pattern_id": str(pat["id"]),
-                    "pattern_name": str(pat.get("name") or pat["id"]),
-                    "start_date": m["start_date"].isoformat() if hasattr(m["start_date"], "isoformat") else str(m["start_date"]),
-                    "end_date": m["end_date"].isoformat() if hasattr(m["end_date"], "isoformat") else str(m["end_date"]),
-                    "matched_states": m.get("matched_states", ""),
-                    "score": score,
-                })
-
-        if hits_today:
-            any_covered = True
-            days_out.append({"date": td.isoformat(), "status": "covered", "hits": hits_today})
-        else:
-            any_missed = True
-            days_out.append({"date": td.isoformat(), "status": "missed", "hits": []})
-
-    if any_covered:
-        overall = "covered"
-    elif any_missed:
-        overall = "missed"
-    else:
-        overall = "insufficient_data"
+        frame = prepare_scan_bars(code, td, period="daily", lookback_bars=window_bars + CHART_WARMUP_BARS)
+        if frame is None or len(frame) < 25 or str(frame["date"].iloc[-1])[:10] != day:
+            if not late:
+                incomplete = True
+            continue
+        for m in match_window(code, frame, patterns, period="daily", window_bars=window_bars):
+            end = str(m["end_date"])[:10]
+            # 与正式日线 end_within=1 对齐。早期命中只作为解释，不能抬高覆盖率。
+            key = "hits" if end == day else "earlier_hits"
+            row[key].append({
+                "pattern_id": str(m["pattern_id"]), "pattern_name": m["pattern_name"],
+                "start_date": str(m["start_date"])[:10], "end_date": end,
+                "matched_states": m["matched_states"], "score": m["score"],
+            })
+        row["status"] = "covered" if row["hits"] else "missed"
+        if late and row["hits"]:
+            late_hit = row
+        elif row["hits"] and first_hit is None:
+            first_hit = day
 
     return {
         "sample_id": detail["sample_id"],
@@ -672,7 +629,11 @@ def replay_sample_against_current_rules(
         "range_source": range_source,
         "start_date": start_d.isoformat(),
         "end_date": end_d.isoformat(),
-        "overall_status": overall,
+        "overall_status": "covered" if first_hit else ("insufficient_data" if incomplete else "missed"),
+        "first_hit_date": first_hit,
+        "first_late_hit": late_hit,
+        "data_complete": not incomplete,
+        "rule_version": version,
         "pattern_count": len(patterns),
         "days": days_out,
     }
@@ -741,8 +702,8 @@ def get_sample_bars(
     agg = aggregate_ohlcv(df, period_n)  # type: ignore[arg-type]
     apply_boll(agg)
     if "boll_upper" in agg.columns and "boll_lower" in agg.columns:
-        agg["pct_b"] = calc_pct_b(agg["close"], agg["boll_lower"], agg["boll_upper"])
-    apply_chart_subpanes(agg)
+        agg["pct_b"] = calc_pct_b(agg["close"], agg["boll_upper"], agg["boll_lower"])
+    agg = apply_chart_subpanes(agg)
 
     def _f(v: Any, d: int = 4) -> float | None:
         return None if v is None or pd.isna(v) else round(float(v), d)

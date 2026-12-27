@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { fetchPsePages } from '../psePages';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, ChevronDown, ChevronRight, AlertTriangle, Clock, Play } from 'lucide-react';
 import KlineBollSubpaneChart, { type KlineSubpaneBar } from './KlineBollSubpaneChart';
 
@@ -275,26 +276,18 @@ export default function PseHistoryTab({ apiBase }: { apiBase: string }) {
     });
   };
 
+  const runRequest = useRef<AbortController | null>(null);
   const loadRuns = useCallback(() => {
+    runRequest.current?.abort();
+    const controller = new AbortController();
+    runRequest.current = controller;
     setRunsLoading(true);
     setRunsError(null);
-    const qs = new URLSearchParams({ limit: '50', offset: '0' });
+    const qs = new URLSearchParams();
     if (dateFilter.trim()) qs.set('trade_date', dateFilter.trim());
-    fetch(`${apiBase}/api/pse/v1/runs?${qs.toString()}`)
-      .then(async (res) => {
-        const text = await res.text();
-        let json: { success?: boolean; data?: { items?: PseRun[] }; error?: { message?: string } } | null;
-        try {
-          json = JSON.parse(text);
-        } catch {
-          json = null;
-        }
-        if (!res.ok || !json?.success) {
-          setRunsError(json?.error?.message || `读取扫描批次失败（HTTP ${res.status}）`);
-          setRuns([]);
-          return;
-        }
-        const items: PseRun[] = json.data?.items || [];
+    fetchPsePages<PseRun>(`${apiBase}/api/pse/v1/runs`, qs, controller.signal)
+      .then((items) => {
+        if (controller.signal.aborted) return;
         setRuns(items);
         setSelectedRunId((prev) => {
           if (prev && items.some((r) => r.run_id === prev)) return prev;
@@ -302,8 +295,12 @@ export default function PseHistoryTab({ apiBase }: { apiBase: string }) {
           return current?.run_id || items[0]?.run_id || '';
         });
       })
-      .catch(() => setRunsError('网络错误，无法读取扫描批次'))
-      .finally(() => setRunsLoading(false));
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        setRuns([]);
+        setRunsError(error instanceof Error ? error.message : '读取扫描批次失败');
+      })
+      .finally(() => { if (!controller.signal.aborted) setRunsLoading(false); });
   }, [apiBase, dateFilter]);
 
   useEffect(() => {
@@ -313,6 +310,7 @@ export default function PseHistoryTab({ apiBase }: { apiBase: string }) {
     });
     return () => {
       cancelled = true;
+      runRequest.current?.abort();
     };
   }, [loadRuns]);
 
@@ -366,6 +364,7 @@ export default function PseHistoryTab({ apiBase }: { apiBase: string }) {
   };
 
   useEffect(() => {
+    const controller = new AbortController();
     let cancelled = false;
     Promise.resolve().then(() => {
       if (cancelled) return;
@@ -383,22 +382,20 @@ export default function PseHistoryTab({ apiBase }: { apiBase: string }) {
       setCandsLoading(true);
       setCandsError(null);
       setExpandedId(null);
-      const qs = new URLSearchParams({ group, limit: '200', offset: '0' });
-      fetch(`${apiBase}/api/pse/v1/runs/${encodeURIComponent(selectedRun.run_id)}/candidates?${qs.toString()}`)
-        .then((res) => res.json())
-        .then((json) => {
+      fetchPsePages<PseCandidateItem>(
+        `${apiBase}/api/pse/v1/runs/${encodeURIComponent(selectedRun.run_id)}/candidates`,
+        new URLSearchParams({ group }), controller.signal,
+      )
+        .then((items) => {
           if (cancelled) return;
-          if (!json?.success) {
-            setCandsError(json?.error?.message || '读取候选列表失败');
-            setCandidates([]);
-            setCandsTotal(0);
-            return;
-          }
-          setCandidates(json.data?.items || []);
-          setCandsTotal(Number(json.data?.total || 0));
+          setCandidates(items);
+          setCandsTotal(items.length);
         })
-        .catch(() => {
-          if (!cancelled) setCandsError('网络错误，无法读取候选列表');
+        .catch((error) => {
+          if (cancelled) return;
+          setCandidates([]);
+          setCandsTotal(0);
+          setCandsError(error instanceof Error ? error.message : '读取候选列表失败');
         })
         .finally(() => {
           if (!cancelled) setCandsLoading(false);
@@ -406,6 +403,7 @@ export default function PseHistoryTab({ apiBase }: { apiBase: string }) {
     });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [apiBase, selectedRun, group]);
 

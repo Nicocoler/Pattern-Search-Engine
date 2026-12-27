@@ -25,3 +25,6 @@ Untitled
 !.env.example
 Thumbs.db
 .DS_Store
+data/pse_attachments
+backups
+tests

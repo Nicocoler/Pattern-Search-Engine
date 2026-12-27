@@ -226,14 +226,9 @@ class DataCenterSync:
 
     @staticmethod
     def calendar_expected_latest(as_of: date | None = None) -> date:
-        """日历启发式应有最新交易日（周末回退到周五；法定节假日靠市场水位兜底）。"""
-        d = as_of or today_beijing()
-        weekday = d.weekday()
-        if weekday == 5:
-            return d - timedelta(days=1)
-        if weekday == 6:
-            return d - timedelta(days=2)
-        return d
+        from backend.app.pse.trading_days import expected_latest
+
+        return expected_latest(as_of or today_beijing())
 
     def get_market_max_bar_date(self):
         """全市场 daily_bars 已落库的最大日期（用于识别落后个股）。"""
@@ -546,7 +541,7 @@ class DataCenterSync:
     def sync_today_data(self, max_workers=8):
         """
         增量同步至期望交易日，并自动补齐落后个股的中间缺口。
-        选股规则：个股本地 MAX(date) < 日历期望日（周末按上周五），
+        选股规则：个股本地 MAX(date) < 日历期望日（交易所开市日），
         不再仅看“是否有日历今天这一行”——避免周末误判，并强制追平长期落后股。
         """
         logger.info("开始同步当日最新股票行情数据（含落后个股缺口补齐）...")

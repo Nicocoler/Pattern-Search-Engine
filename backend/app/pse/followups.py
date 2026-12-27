@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 from typing import Any, Sequence
 
 from backend.app.core import db
 from backend.app.core.timeutil import isoformat_beijing
 from backend.app.pse.common import DEFAULT_OWNER, make_id_str
+from backend.app.pse.trading_days import next_session
 from backend.app.pse.evidence import build_evidence_payload_from_frame, save_market_evidence
 
 
@@ -18,22 +19,13 @@ def advance_trading_sessions(
     *,
     trading_calendar: Sequence[date] | None = None,
 ) -> date:
-    """按交易日历向后推进 offset_sessions 个交易日。
-
-    若未提供可靠交易日历，则按工作日（跳过周六/周日）顺延。
-    """
+    """优先采用给定的交易日历，默认按交易所开市日顺延。"""
     n = max(1, int(offset_sessions))
     if trading_calendar:
         future = sorted({d for d in trading_calendar if d > base_date})
         if len(future) >= n:
             return future[n - 1]
-    cur = base_date
-    remaining = n
-    while remaining > 0:
-        cur = cur + timedelta(days=1)
-        if cur.weekday() < 5:
-            remaining -= 1
-    return cur
+    return next_session(base_date, n)
 
 
 def _format_followup_row(row: dict[str, Any]) -> dict[str, Any]:

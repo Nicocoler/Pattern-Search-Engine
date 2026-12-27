@@ -10,12 +10,13 @@ from psycopg2.extras import Json
 
 from backend.app.core import db
 from backend.app.core.timeutil import isoformat_beijing
+from backend.app.pse.trading_days import known_day, sessions_between
 from backend.app.pse.common import (
     ALLOWED_RUN_TRANSITIONS,
     DEFAULT_END_WITHIN,
     DEFAULT_PERIOD,
     DEFAULT_WINDOW_BARS,
-    SCOPE_DAILY_MARKET_V1,
+    DEFAULT_FORMAL_SCOPE,
     VALID_ORIGINS,
     VALID_PERIODS,
     VALID_PURPOSES,
@@ -61,6 +62,20 @@ def _format_run_row(row: dict[str, Any], *, current_run_id: int | None = None) -
     }
 
 
+def validate_formal_params(
+    scope: str, period: str, window_bars: int, end_within: int, codes: list[str] | None,
+) -> None:
+    if (scope != DEFAULT_FORMAL_SCOPE or period != DEFAULT_PERIOD or codes
+            or window_bars != DEFAULT_WINDOW_BARS or end_within != DEFAULT_END_WITHIN):
+        raise InvalidInputError("正式扫描仅支持全市场日线、60 根窗口、近 1 根结束，其他参数请使用研究扫描")
+
+
+def validate_formal_date(cur, td: date) -> None:
+    cur.execute("SELECT MAX(date) AS latest FROM daily_bars")
+    if cur.fetchone()["latest"] != td or (known_day(td) and not sessions_between(td, td)):
+        raise InvalidInputError("正式扫描只允许最新有效行情日，历史日期请使用研究扫描")
+
+
 def _validate_run_request(
     *,
     request_id: str,
@@ -92,10 +107,7 @@ def _validate_run_request(
     if int(end_within) <= 0:
         raise InvalidInputError("end_within 必须 > 0")
     if purpose_n == "formal":
-        if period_n != "daily":
-            raise InvalidInputError("formal 正式批次仅允许 daily 周期")
-        if codes is not None and len(codes) > 0:
-            raise InvalidInputError("formal 正式批次不允许传入 codes 子集")
+        validate_formal_params(scope_n, period_n, window_bars, end_within, codes)
     return req_id, origin_n, purpose_n, scope_n, period_n
 
 
@@ -105,7 +117,7 @@ def create_or_get_scan_run(
     origin: str,
     purpose: str,
     trade_date: date | str,
-    scope: str = SCOPE_DAILY_MARKET_V1,
+    scope: str = DEFAULT_FORMAL_SCOPE,
     period: str = DEFAULT_PERIOD,
     window_bars: int = DEFAULT_WINDOW_BARS,
     end_within: int = DEFAULT_END_WITHIN,
@@ -151,6 +163,11 @@ def create_or_get_scan_run(
         conn = db.acquire(dict_cursor=True)
     try:
         with conn.cursor() as cur:
+            if purpose_n == "formal":
+                # 已处理请求应能跨日重试。新请求在插入前校验，不占用操作键。
+                cur.execute("SELECT 1 FROM pse_scan_runs WHERE request_id = %s", (req_id,))
+                if not cur.fetchone():
+                    validate_formal_date(cur, td)
             # 先尝试原子插入；若 request_id 冲突则读取既有记录校验摘要
             cur.execute(
                 """

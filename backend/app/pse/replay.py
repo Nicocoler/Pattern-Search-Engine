@@ -136,7 +136,7 @@ def build_replay_bars(
 
     apply_boll(agg)
     if "boll_upper" in agg.columns and "boll_lower" in agg.columns:
-        agg["pct_b"] = calc_pct_b(agg["close"], agg["boll_lower"], agg["boll_upper"])
+        agg["pct_b"] = calc_pct_b(agg["close"], agg["boll_upper"], agg["boll_lower"])
     else:
         agg["pct_b"] = None
     agg = apply_chart_subpanes(agg)

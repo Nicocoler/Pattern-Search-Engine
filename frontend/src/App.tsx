@@ -3,7 +3,7 @@
 // 职责：实现布林编排扫描、个股走势看盘、收藏夹管理、通达信导出与行情数据仓库管护
 // =============================================================================
 
-import { useState, useEffect, useLayoutEffect, useRef, type CSSProperties, type MutableRefObject, type ReactNode } from 'react';
+import { useState, useCallback, useMemo, useEffect, useLayoutEffect, useRef, type CSSProperties, type MutableRefObject, type ReactNode } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react';
 import ReactECharts from 'echarts-for-react';
 import {
@@ -29,6 +29,7 @@ import {
 import './App.css';
 import { DatePickerField } from './components/DatePickerField';
 import PseHistoryTab from './components/PseHistoryTab';
+import ResearchTab from './components/ResearchTab';
 import PseReviewTab from './components/PseReviewTab';
 import PseHistorySampleTab from './components/PseHistorySampleTab';
 
@@ -341,8 +342,13 @@ function subpaneTitlesOption(bar: Bar | undefined) {
   ];
 }
 
+type AxisPointerEvent = {
+  axesInfo?: { value?: string | number; seriesDataIndices?: { dataIndex?: number }[] }[];
+};
+type TooltipItem = { seriesName?: string; dataIndex: number };
+
 /** 从 updateAxisPointer 事件解析当前 K 线 dataIndex */
-function axisPointerDataIndex(event: any, bars: Bar[]): number | null {
+function axisPointerDataIndex(event: AxisPointerEvent, bars: Bar[]): number | null {
   const infos = event?.axesInfo;
   if (!Array.isArray(infos)) return null;
   for (const info of infos) {
@@ -379,13 +385,17 @@ function syncSubpaneTitles(
   );
 }
 
-function makeSubpanePointerEvents(
+function useSubpanePointerEvents(
   chartRef: MutableRefObject<{ getEchartsInstance: () => { setOption: (opt: object, opts?: object) => void } } | null>,
   barsRef: MutableRefObject<Bar[]>,
   idxRef: MutableRefObject<number | null>,
 ) {
-  return {
-    updateAxisPointer: (event: any) => {
+  const onHoverBarIndex = useCallback((idx: number) => {
+    // 避免在 tooltip formatter 内同步调用 setOption。
+    queueMicrotask(() => syncSubpaneTitles(chartRef.current?.getEchartsInstance(), barsRef.current, idx, idxRef));
+  }, [chartRef, barsRef, idxRef]);
+  const events = useMemo(() => ({
+    updateAxisPointer: (event: AxisPointerEvent) => {
       const bars = barsRef.current;
       const idx = axisPointerDataIndex(event, bars);
       if (idx == null) return;
@@ -401,7 +411,8 @@ function makeSubpanePointerEvents(
         idxRef,
       );
     },
-  };
+  }), [chartRef, barsRef, idxRef]);
+  return { events, onHoverBarIndex };
 }
 
 const ZONE_CHAR_LABEL: Record<string, string> = {
@@ -471,7 +482,6 @@ function describeBollRegex(regex: string): BollRegexDescribe {
 
   try {
     // 与后端 re.compile 一致：先确认语法可编译
-    // eslint-disable-next-line no-new
     new RegExp(raw);
   } catch {
     return { ok: false, text: '正则语法无效', kind: 'invalid' };
@@ -982,10 +992,10 @@ export default function App() {
   const apiBase =
     (import.meta.env.VITE_API_BASE as string | undefined) ??
     (import.meta.env.DEV ? 'http://localhost:8000' : '');
-  const [activeTab, setActiveTab] = useState<'settings' | 'boll_pattern' | 'stock_view' | 'pse_history' | 'pse_review' | 'pse_samples'>(() => {
+  const [activeTab, setActiveTab] = useState<'settings' | 'boll_pattern' | 'stock_view' | 'pse_history' | 'pse_review' | 'pse_samples' | 'pse_research'>(() => {
     try {
       const t = new URLSearchParams(window.location.search).get('tab');
-      if (t === 'settings' || t === 'boll_pattern' || t === 'stock_view' || t === 'pse_history' || t === 'pse_review' || t === 'pse_samples') {
+      if (t === 'settings' || t === 'boll_pattern' || t === 'stock_view' || t === 'pse_history' || t === 'pse_review' || t === 'pse_samples' || t === 'pse_research') {
         return t;
       }
     } catch {
@@ -1074,29 +1084,28 @@ export default function App() {
   const [stockViewLoading, setStockViewLoading] = useState(false);
   const [stockViewZoneOpen, setStockViewZoneOpen] = useState(false);
   const [stockViewZoneString, setStockViewZoneString] = useState('');
-  const [stockViewZoneLoading, setStockViewZoneLoading] = useState(false);
+  const [loadedZoneKey, setLoadedZoneKey] = useState('');
+  const zoneKey = selectedStockView ? bollStatesUrl(apiBase, selectedStockView.code, chartPeriod) : '';
+  const stockViewZoneLoading = loadedZoneKey !== zoneKey;
   const stockViewReqKeyRef = useRef('');
   /** 周期切换已立即拉图时，跳过随后的 lookback 防抖 effect，避免重复请求 */
   const skipBarsDebounceRef = useRef(false);
   const stockSearchWrapRef = useRef<HTMLDivElement | null>(null);
-  const bollAxisTooltipCacheRef = useRef<{ key: string; index: number; html: string } | null>(null);
-  const stockViewAxisTooltipCacheRef = useRef<{ key: string; index: number; html: string } | null>(null);
-  const bollAxisTooltipPosRef = useRef<{ key: string; index: number; pos: [number, number] } | null>(null);
-  const stockViewAxisTooltipPosRef = useRef<{ key: string; index: number; pos: [number, number] } | null>(null);
   const bollChartRef = useRef<InstanceType<typeof ReactECharts> | null>(null);
   const stockViewChartRef = useRef<InstanceType<typeof ReactECharts> | null>(null);
   const bollBarsRef = useRef<Bar[]>([]);
   const stockViewBarsRef = useRef<Bar[]>([]);
   const bollSubpaneIdxRef = useRef<number | null>(null);
   const stockViewSubpaneIdxRef = useRef<number | null>(null);
-  const bollSubpanePointerEvents = useRef(
-    makeSubpanePointerEvents(bollChartRef, bollBarsRef, bollSubpaneIdxRef),
-  ).current;
-  const stockViewSubpanePointerEvents = useRef(
-    makeSubpanePointerEvents(stockViewChartRef, stockViewBarsRef, stockViewSubpaneIdxRef),
-  ).current;
-  bollBarsRef.current = bollBars;
-  stockViewBarsRef.current = stockViewBars;
+  const bollSubpanePointerEvents = useSubpanePointerEvents(bollChartRef, bollBarsRef, bollSubpaneIdxRef);
+  const stockViewSubpanePointerEvents = useSubpanePointerEvents(stockViewChartRef, stockViewBarsRef, stockViewSubpaneIdxRef);
+  useLayoutEffect(() => {
+    bollBarsRef.current = bollBars;
+    stockViewBarsRef.current = stockViewBars;
+    // notMerge 重建图表后，下一次十字光标移动应刷新副图标题。
+    bollSubpaneIdxRef.current = null;
+    stockViewSubpaneIdxRef.current = null;
+  }, [bollBars, stockViewBars, chartPeriod]);
   const [bollShowManage, setBollShowManage] = useState(false);
   const [bollManageOnlyEnabled, setBollManageOnlyEnabled] = useState(
     () => localStorage.getItem('boll_manage_only_enabled') === '1',
@@ -1198,7 +1207,7 @@ export default function App() {
       } else {
         showToast('同步启动失败：' + (json.error || json.message));
       }
-    } catch (e) {
+    } catch {
       showToast('未连接上后端服务，同步指令发送超时。');
     } finally {
       setTimeout(() => setSyncing(false), 3000);
@@ -1225,7 +1234,7 @@ export default function App() {
       } else {
         showToast('同步启动失败：' + (json.error || json.message));
       }
-    } catch (e) {
+    } catch {
       showToast('未连接上后端服务，同步指令发送超时。');
     } finally {
       setTimeout(() => setSyncingToday(false), 3000);
@@ -2225,6 +2234,7 @@ export default function App() {
     setStockSearchItems([]);
     setStockSearchHighlightIndex(0);
     setStockViewFavorited(false);
+    setLoadedZoneKey('');
     setStockViewZoneOpen(false);
     setStockViewZoneString('');
     stockViewReqKeyRef.current = '';
@@ -2408,36 +2418,41 @@ export default function App() {
 
   useEffect(() => {
     if (activeTab !== 'boll_pattern') return;
-    void fetchBollPatterns();
-    if (bollListMode === 'favorites') {
-      void fetchBollFavorites({ selectFirst: false });
-    } else {
-      void fetchBollMatches();
-    }
-    // 预取收藏数量，供「收藏夹 N」角标（布林命中 + 个股）
-    void (async () => {
-      try {
-        const [bollRes, stockRes] = await Promise.all([
-          fetch(`${apiBase}/api/boll-pattern-favorites?limit=1`),
-          fetch(`${apiBase}/api/stock-favorites?limit=1`),
-        ]);
-        const bollJson = await bollRes.json();
-        const stockJson = await stockRes.json();
-        const n =
-          (bollJson.success ? Number(bollJson.data?.total || 0) : 0) +
-          (stockJson.success ? Number(stockJson.data?.total || 0) : 0);
-        setBollFavoriteTotal(n);
-      } catch {
-        /* ignore */
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      void fetchBollPatterns();
+      if (bollListMode === 'favorites') {
+        void fetchBollFavorites({ selectFirst: false });
+      } else {
+        void fetchBollMatches();
       }
-    })();
-    // 进入页时若后台已在扫，恢复进度展示
-    void (async () => {
-      const prog = await fetchBollScanStatus();
-      if (prog?.running || prog?.phase === 'preparing' || prog?.phase === 'scanning') {
-        setBollScanning(true);
-      }
-    })();
+      // 预取收藏数量，供「收藏夹 N」角标（布林命中 + 个股）
+      void (async () => {
+        try {
+          const [bollRes, stockRes] = await Promise.all([
+            fetch(`${apiBase}/api/boll-pattern-favorites?limit=1`),
+            fetch(`${apiBase}/api/stock-favorites?limit=1`),
+          ]);
+          const bollJson = await bollRes.json();
+          const stockJson = await stockRes.json();
+          const n =
+            (bollJson.success ? Number(bollJson.data?.total || 0) : 0) +
+            (stockJson.success ? Number(stockJson.data?.total || 0) : 0);
+          if (!cancelled) setBollFavoriteTotal(n);
+        } catch {
+          /* ignore */
+        }
+      })();
+      // 进入页时若后台已在扫，恢复进度展示
+      void (async () => {
+        const prog = await fetchBollScanStatus();
+        if (prog?.running || prog?.phase === 'preparing' || prog?.phase === 'scanning') {
+          if (!cancelled) setBollScanning(true);
+        }
+      })();
+    });
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, apiBase, bollEndWithinDays, bollPatternFilter, bollScanPeriod]);
 
@@ -2445,12 +2460,7 @@ export default function App() {
   useEffect(() => {
     if (activeTab !== 'stock_view') return;
     const q = stockSearchQuery.trim();
-    if (q.length < 1) {
-      setStockSearchItems([]);
-      setStockSearchOpen(false);
-      setStockSearchHighlightIndex(0);
-      return;
-    }
+    if (!q) return;
     // 已选中且输入框仍是「代码 名称」展示时，不重复搜
     if (
       selectedStockView &&
@@ -2492,10 +2502,7 @@ export default function App() {
 
   // 个股走势：查询是否已收藏
   useEffect(() => {
-    if (activeTab !== 'stock_view' || !selectedStockView?.code) {
-      setStockViewFavorited(false);
-      return;
-    }
+    if (activeTab !== 'stock_view' || !selectedStockView?.code) return;
     let cancelled = false;
     const code = selectedStockView.code;
     (async () => {
@@ -2519,11 +2526,7 @@ export default function App() {
   useEffect(() => {
     if (activeTab !== 'boll_pattern') return;
     const q = bollTryCode.trim();
-    if (q.length < 1) {
-      setBollTrySearchItems([]);
-      setBollTrySearchOpen(false);
-      return;
-    }
+    if (!q) return;
     if (
       bollTrySelected &&
       q === `${bollTrySelected.code.toUpperCase()} ${bollTrySelected.name || ''}`.trim()
@@ -2580,12 +2583,11 @@ export default function App() {
 
   // 个股走势：展开 zone 时再请求（日/周/月）
   useEffect(() => {
-    if (activeTab !== 'stock_view' || !stockViewZoneOpen || !selectedStockView) return;
+    if (activeTab !== 'stock_view' || !stockViewZoneOpen || !zoneKey) return;
     let cancelled = false;
-    setStockViewZoneLoading(true);
     void (async () => {
       try {
-        const res = await fetch(bollStatesUrl(apiBase, selectedStockView.code, chartPeriod));
+        const res = await fetch(zoneKey);
         const json = await res.json();
         if (cancelled) return;
         if (json.success) {
@@ -2600,14 +2602,13 @@ export default function App() {
           showToast('加载 zone 异常');
         }
       } finally {
-        if (!cancelled) setStockViewZoneLoading(false);
+        if (!cancelled) setLoadedZoneKey(zoneKey);
       }
     })();
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, stockViewZoneOpen, selectedStockView?.code, chartPeriod, apiBase]);
+  }, [activeTab, stockViewZoneOpen, zoneKey]);
 
   // 布林编排详情图：回看变更防抖重拉（周期切换立即请求）
   useEffect(() => {
@@ -2883,9 +2884,6 @@ export default function App() {
   // 5.0b/c 布林主图 + 通达信 MACD/KDJ 副图（三 grid；仅编排页 / 个股走势）
   const buildKlineBollSubpaneOption = (args: {
     bars: Bar[];
-    tooltipCacheKey: string;
-    tooltipCacheRef: MutableRefObject<{ key: string; index: number; html: string } | null>;
-    tooltipPosRef: MutableRefObject<{ key: string; index: number; pos: [number, number] } | null>;
     highlightStart?: string;
     highlightEnd?: string;
     hasHighlight?: boolean;
@@ -2896,11 +2894,11 @@ export default function App() {
     /** 十字光标落在某根 K 时回调，用于刷新副图左上角 MACD/KDJ */
     onHoverBarIndex?: (idx: number) => void;
   }) => {
+    // 缓存只在同一份 option 的回调间共享，换图时自然失效。
+    let tooltipCache: { index: number; html: string } | null = null;
+    let tooltipPos: { index: number; pos: [number, number] } | null = null;
     const {
       bars,
-      tooltipCacheKey,
-      tooltipCacheRef,
-      tooltipPosRef,
       highlightStart,
       highlightEnd,
       hasHighlight = false,
@@ -2978,13 +2976,13 @@ export default function App() {
         backgroundColor: 'rgba(15, 23, 42, 0.95)',
         borderColor: 'rgba(255,255,255,0.12)',
         textStyle: { color: '#e2e8f0', fontSize: 11 },
-        formatter: (params: any) => {
-          const kParam = (params || []).find((p: any) => p.seriesName === candleName);
-          const cached = tooltipCacheRef.current;
+        formatter: (params: TooltipItem[]) => {
+          const kParam = (params || []).find((p) => p.seriesName === candleName);
+          const cached = tooltipCache;
           if (!kParam) return cached?.html ?? '';
           const idx = kParam.dataIndex as number;
           onHoverBarIndex?.(idx);
-          if (cached && cached.key === tooltipCacheKey && cached.index === idx) {
+          if (cached && cached.index === idx) {
             return cached.html;
           }
           const b = bars[idx];
@@ -3025,17 +3023,17 @@ export default function App() {
             }
           }
           html += `</div></div>`;
-          tooltipCacheRef.current = { key: tooltipCacheKey, index: idx, html };
+          tooltipCache = { index: idx, html };
           return html;
         },
-        position: (point: number[], params: any, _dom: HTMLElement, _rect: any, size: { contentSize: number[]; viewSize: number[] }) => {
+        position: (point: number[], params: TooltipItem | TooltipItem[], _dom: HTMLElement, _rect: unknown, size: { contentSize: number[]; viewSize: number[] }) => {
           const list = Array.isArray(params) ? params : params ? [params] : [];
-          const kParam = list.find((p: any) => p?.seriesName === candleName);
+          const kParam = list.find((p) => p?.seriesName === candleName);
           const idx = typeof kParam?.dataIndex === 'number'
             ? kParam.dataIndex
-            : tooltipCacheRef.current?.index;
-          const posCache = tooltipPosRef.current;
-          if (posCache && posCache.key === tooltipCacheKey && posCache.index === idx && idx != null) {
+            : tooltipCache?.index;
+          const posCache = tooltipPos;
+          if (posCache && posCache.index === idx && idx != null) {
             return posCache.pos;
           }
           // 固定落在主图 K 线 grid 下方（约 26.5%），避免挡住蜡烛；水平随光标并夹紧
@@ -3046,7 +3044,7 @@ export default function App() {
           const y = Math.min(Math.max(mainGridBottom + 4, 8), maxY);
           const pos: [number, number] = [x, y];
           if (idx != null) {
-            tooltipPosRef.current = { key: tooltipCacheKey, index: idx, pos };
+            tooltipPos = { index: idx, pos };
           }
           return pos;
         },
@@ -3186,7 +3184,7 @@ export default function App() {
           barWidth: 1,
           barCategoryGap: '80%',
           itemStyle: {
-            color: (params: any) =>
+            color: (params: { value?: number | null }) =>
               (params.value ?? 0) >= 0 ? CHART_UP_RED : CHART_DOWN_GREEN,
             borderRadius: 0,
           },
@@ -3284,16 +3282,8 @@ export default function App() {
         zoneBounds = parseZoneBounds(p.zone_thresholds ?? p.effective?.zone_thresholds);
       }
     }
-    const zbKey = `${zoneBounds.m}:${zoneBounds.h}:${zoneBounds.u}`;
-    // option 会 notMerge 重建副图抬头，清掉 index 缓存以便光标再移时刷新
-    bollSubpaneIdxRef.current = null;
     return buildKlineBollSubpaneOption({
       bars: bollBars,
-      tooltipCacheKey: selectedBollMatch
-        ? `${selectedBollMatch.id}:${chartPeriod}:${zbKey}`
-        : `preview:${bollPreviewMeta?.code || 'na'}:${chartPeriod}:${zbKey}`,
-      tooltipCacheRef: bollAxisTooltipCacheRef,
-      tooltipPosRef: bollAxisTooltipPosRef,
       highlightStart,
       highlightEnd,
       hasHighlight,
@@ -3301,17 +3291,7 @@ export default function App() {
       edgeHits: chartPeriod === 'daily' ? (selectedBollMatch?.edge_hits || []) : [],
       candleName: `${CHART_PERIOD_LABEL[chartPeriod]}K`,
       zoneBounds,
-      onHoverBarIndex: (idx) => {
-        // 避免在 tooltip formatter 主流程里同步 setOption
-        queueMicrotask(() => {
-          syncSubpaneTitles(
-            bollChartRef.current?.getEchartsInstance?.(),
-            bollBarsRef.current,
-            idx,
-            bollSubpaneIdxRef,
-          );
-        });
-      },
+      onHoverBarIndex: bollSubpanePointerEvents.onHoverBarIndex,
     });
   };
 
@@ -3323,10 +3303,6 @@ export default function App() {
     // 立刻清空旧周期序列，避免 ECharts 日→周/月 morph 拉丝
     setStockViewBars([]);
     stockViewReqKeyRef.current = '';
-    bollAxisTooltipCacheRef.current = null;
-    stockViewAxisTooltipCacheRef.current = null;
-    bollAxisTooltipPosRef.current = null;
-    stockViewAxisTooltipPosRef.current = null;
     bollSubpaneIdxRef.current = null;
     stockViewSubpaneIdxRef.current = null;
 
@@ -3458,23 +3434,10 @@ export default function App() {
   // 5.0c 个股走势页：单股 K 线 + 布林 + MACD/KDJ
   const getStockViewChartOption = () => {
     if (!stockViewBars.length || !selectedStockView) return {};
-    stockViewSubpaneIdxRef.current = null;
     return buildKlineBollSubpaneOption({
       bars: stockViewBars,
-      tooltipCacheKey: `${selectedStockView.code}:${chartPeriod}`,
-      tooltipCacheRef: stockViewAxisTooltipCacheRef,
-      tooltipPosRef: stockViewAxisTooltipPosRef,
       candleName: `${CHART_PERIOD_LABEL[chartPeriod]}K`,
-      onHoverBarIndex: (idx) => {
-        queueMicrotask(() => {
-          syncSubpaneTitles(
-            stockViewChartRef.current?.getEchartsInstance?.(),
-            stockViewBarsRef.current,
-            idx,
-            stockViewSubpaneIdxRef,
-          );
-        });
-      },
+      onHoverBarIndex: stockViewSubpanePointerEvents.onHoverBarIndex,
     });
   };
 
@@ -3532,6 +3495,10 @@ export default function App() {
           onClick={() => setActiveTab('pse_samples')}
         >
           <BookmarkPlus size={16} /> 历史采集
+        </button>
+        <button className={`tab-btn ${activeTab === 'pse_research' ? 'active' : ''}`}
+          onClick={() => setActiveTab('pse_research')}>
+          <History size={16} /> 样本研究
         </button>
         <button
           className={`tab-btn ${activeTab === 'settings' ? 'active' : ''}`}
@@ -4070,7 +4037,7 @@ export default function App() {
                           style={{ height: '100%', width: '100%' }}
                           notMerge
                           opts={{ renderer: 'canvas' }}
-                          onEvents={bollSubpanePointerEvents}
+                          onEvents={bollSubpanePointerEvents.events}
                         />
                       </div>
                     )}
@@ -4834,7 +4801,9 @@ export default function App() {
                             onChange={(e) => {
                               setBollTryCode(e.target.value);
                               setBollTrySelected(null);
-                              setBollTrySearchOpen(true);
+                              setBollTrySearchItems([]);
+                              setBollTrySearchLoading(false);
+                              setBollTrySearchOpen(Boolean(e.target.value.trim()));
                             }}
                             onFocus={() => {
                               if (bollTrySearchItems.length > 0) setBollTrySearchOpen(true);
@@ -4994,7 +4963,9 @@ export default function App() {
                       placeholder="如 茅台、600519、sydq"
                       onChange={(e) => {
                         setStockSearchQuery(e.target.value);
-                        setStockSearchOpen(true);
+                        setStockSearchItems([]);
+                        setStockSearchLoading(false);
+                        setStockSearchOpen(Boolean(e.target.value.trim()));
                         setStockSearchHighlightIndex(0);
                       }}
                       onFocus={() => {
@@ -5125,7 +5096,7 @@ export default function App() {
                         style={{ height: '640px', width: '100%' }}
                         notMerge
                         opts={{ renderer: 'canvas' }}
-                        onEvents={stockViewSubpanePointerEvents}
+                        onEvents={stockViewSubpanePointerEvents.events}
                       />
                       <div style={{ marginTop: '0.75rem' }}>
                         <button
@@ -5166,6 +5137,7 @@ export default function App() {
           {activeTab === 'pse_review' && <PseReviewTab apiBase={apiBase} />}
 
           {/* ==================== 6. PSE 历史形态采集 Tab (M4) ==================== */}
+          {activeTab === 'pse_research' && <ResearchTab apiBase={apiBase} onReview={() => setActiveTab('pse_review')} />}
           {activeTab === 'pse_samples' && <PseHistorySampleTab apiBase={apiBase} />}
 
         </section>

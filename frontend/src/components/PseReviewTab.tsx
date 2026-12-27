@@ -1,3 +1,4 @@
+import ResearchQuality from './ResearchQuality';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
@@ -153,7 +154,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
   const [period, setPeriod] = useState<'daily' | 'weekly' | 'monthly'>('daily');
   const [view, setView] = useState<'as_of' | 'after'>('as_of');
   const [bars, setBars] = useState<ReplayData | null>(null);
-  const [chartReady, setChartReady] = useState(false);
+  const [queueLoading, setQueueLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -165,10 +166,19 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
   const [patternGroups, setPatternGroups] = useState<PatternGroup[]>([]);
   const [patternFilter, setPatternFilter] = useState<string>('');
   const chartReqRef = useRef(0);
+  const queueReqRef = useRef<AbortController | null>(null);
+  const [queuePage, setQueuePage] = useState({ offset: 0, total: 0 });
+  const pageSize = 200;
 
   const currentTask = useMemo(
-    () => tasks.find((t) => t.task_id === currentTaskId) || detail?.task || null,
-    [tasks, currentTaskId, detail],
+    () => tasks.find((t) => t.task_id === currentTaskId) || null,
+    [tasks, currentTaskId],
+  );
+
+  const chartReady = Boolean(
+    !queueLoading && currentTask && detail?.task.task_id === currentTask.task_id &&
+    bars && bars.evidence_id === currentTask.evidence_id && bars.code === currentTask.code &&
+    bars.as_of === currentTask.target_date && bars.period === period && bars.view === view && bars.bars.length,
   );
 
   const loadStats = useCallback(
@@ -193,13 +203,33 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
   }, [apiBase]);
 
   const loadQueue = useCallback(
-    async (preserveTaskId?: string | null) => {
+    async (preserveTaskId?: string | null, offset = 0) => {
+      queueReqRef.current?.abort();
+      const controller = new AbortController();
+      queueReqRef.current = controller;
+      setQueueLoading(true);
       const groupParam = queueTab === 'backlog' ? 'backlog' : 'today';
-      const qs = new URLSearchParams({ group: groupParam, limit: '200', offset: '0' });
+      const qs = new URLSearchParams({
+        group: groupParam, pending_first: 'true', limit: String(pageSize), offset: String(offset),
+      });
+      if (queueTab === 'new') qs.set('source', 'new');
+      if (queueTab === 'done') qs.set('state', 'done');
       if (queueTab === 'followup') qs.set('source', 'followup');
       if (patternFilter) qs.set('pattern_key', patternFilter);
-      const res = await fetch(`${apiBase}/api/pse/v1/reviews?${qs.toString()}`);
+      const res = await fetch(`${apiBase}/api/pse/v1/reviews?${qs.toString()}`, {
+        signal: controller.signal,
+      }).catch(() => null);
+      if (controller.signal.aborted) return;
+      if (!res) {
+        setQueueLoading(false);
+        setTasks([]);
+        setCurrentTaskId(null);
+        setErrorMsg('加载复盘队列失败，请刷新');
+        return;
+      }
       const json = await safeJson(res);
+      if (controller.signal.aborted) return;
+      setQueueLoading(false);
       if (!res.ok || !json?.success) {
         setErrorMsg(json?.error?.message || `读取复盘任务失败（HTTP ${res.status}）`);
         setTasks([]);
@@ -210,23 +240,19 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
       setTradeDate(data.trade_date || null);
       setStale(Boolean(data.stale));
       setPatternGroups(Array.isArray(data.pattern_groups) ? (data.pattern_groups as PatternGroup[]) : []);
-      const allItems: ReviewTask[] = data.items || [];
-      let filtered = allItems;
-      if (queueTab === 'new') {
-        filtered = allItems.filter((t) => t.sources.some((s) => ['initial', 'first', 'returning', 'gap'].includes(s)));
-      } else if (queueTab === 'done') {
-        filtered = allItems.filter((t) => t.state === 'rated' || t.state === 'skipped');
-      }
+      const filtered: ReviewTask[] = data.items || [];
+      setQueuePage({ offset, total: Number(data.total) });
       setTasks(filtered);
       setCurrentTaskId((prev) => {
-        const want = preserveTaskId ?? prev;
+        const want = preserveTaskId === undefined ? prev : preserveTaskId;
         if (want && filtered.some((t) => t.task_id === want)) return want;
         if (data.resume_task_id && filtered.some((t) => t.task_id === data.resume_task_id)) {
           return data.resume_task_id;
         }
-        return filtered[0]?.task_id || null;
+        return filtered.find(t => t.state === 'pending')?.task_id ??
+          (queueTab === 'done' || offset > 0 ? filtered[0]?.task_id : null) ?? null;
       });
-      await loadStats(data.trade_date || null);
+      await loadStats(data.trade_date || null).catch(() => setErrorMsg('读取复盘统计失败'));
     },
     [apiBase, queueTab, patternFilter, loadStats],
   );
@@ -236,10 +262,11 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
     Promise.resolve().then(() => {
       if (cancelled) return;
       loadPrefs();
-      loadQueue();
+      void loadQueue(null);
     });
     return () => {
       cancelled = true;
+      queueReqRef.current?.abort();
     };
   }, [loadPrefs, loadQueue]);
 
@@ -251,10 +278,9 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
       if (!currentTaskId) {
         setDetail(null);
         setBars(null);
-        setChartReady(false);
         return;
       }
-      setChartReady(false);
+      setBars(null);
       fetch(`${apiBase}/api/pse/v1/reviews/${encodeURIComponent(currentTaskId)}`)
         .then((res) => safeJson(res))
         .then((json) => {
@@ -271,7 +297,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
               if (chartReqRef.current !== seq) return;
               if (bj?.success && bj.data) {
                 setBars(bj.data as ReplayData);
-                setChartReady(true);
+                if (!bj.data.bars?.length) setErrorMsg("该任务缺少可用行情，无法评价");
               }
             });
         })
@@ -281,7 +307,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
           }
         });
     });
-  }, [apiBase, currentTaskId, period, view]);
+  }, [apiBase, currentTaskId, currentTask?.evidence_id, period, view]);
 
   const togglePref = useCallback(
     async (field: 'auto_near' | 'blind') => {
@@ -346,9 +372,9 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
         if (data.auto_followup) {
           setNotice(`已自动安排复看：${data.task.code}（到期 ${data.auto_followup.due_date}）`);
         }
-        const nextId = autoAdvance ? data.next_task_id || data.task.task_id : target.task_id;
-        await loadQueue(nextId);
-        if (nextId === target.task_id) {
+        const nextId = autoAdvance ? data.next_task_id ?? null : target.task_id;
+        await loadQueue(nextId, autoAdvance ? 0 : queuePage.offset);
+        if (nextId === target.task_id && target.task_id === currentTaskId) {
           const detRes = await fetch(`${apiBase}/api/pse/v1/reviews/${encodeURIComponent(target.task_id)}`);
           const detJson = await safeJson(detRes);
           if (detJson?.success) setDetail(detJson.data as ReviewDetail);
@@ -359,7 +385,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
         setSaving(false);
       }
     },
-    [apiBase, saving, loadQueue],
+    [apiBase, saving, loadQueue, queuePage.offset, currentTaskId],
   );
 
   const handleUndo = useCallback(async () => {
@@ -464,7 +490,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
           <button
             type="button"
             onClick={() => togglePref('auto_near')}
-            title="差一点自动复看：开启后，每当评为「3 差一点」会自动安排下一交易日（跳过周末）复看；改评/撤销/跳过时仅取消自动计划，不动手动计划（已自动保存到数据库）。"
+            title="差一点自动复看：开启后，每当评为「3 差一点」会自动安排下一交易日（按交易日历顺延）复看；改评/撤销/跳过时仅取消自动计划，不动手动计划（已自动保存到数据库）。"
             style={{ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '4px 10px', borderRadius: 6, border: '1px solid rgba(148,163,184,0.35)', background: prefs.auto_near ? '#d97706' : 'transparent', color: '#f8fafc', cursor: 'pointer' }}
           >
             <CalendarClock size={13} />
@@ -494,7 +520,8 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
           <button
             key={k}
             type="button"
-            onClick={() => setQueueTab(k)}
+            disabled={saving}
+            onClick={() => { setPatternFilter(''); setQueueTab(k); }}
             style={{
               display: 'inline-flex',
               alignItems: 'center',
@@ -535,6 +562,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
               <div style={{ padding: 10, borderRadius: 6, background: 'rgba(30,41,59,0.8)' }}><div>跳过 / 待处理</div><strong>{stats.skipped} / {stats.pending}</strong></div>
             </div>
           )}
+          {stats?.target_date && <ResearchQuality key={stats.target_date} api={apiBase} day={stats.target_date} />}
         </div>
       )}
 
@@ -547,6 +575,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
               {!prefs.blind && patternGroups.length > 0 && (
                 <div style={{ marginBottom: 8 }}>
                   <select
+                    disabled={saving}
                     value={patternFilter}
                     onChange={(e) => setPatternFilter(e.target.value)}
                     aria-label="按编排规则分类筛选"
@@ -569,6 +598,15 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
                   </select>
                 </div>
               )}
+              {queuePage.total > pageSize && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
+                  <button type="button" disabled={saving || !queuePage.offset}
+                    onClick={() => void loadQueue(null, queuePage.offset - pageSize)}>上一页</button>
+                  {queuePage.offset + 1}–{queuePage.offset + tasks.length} / {queuePage.total}
+                  <button type="button" disabled={saving || queuePage.offset + pageSize >= queuePage.total}
+                    onClick={() => void loadQueue(null, queuePage.offset + pageSize)}>下一页</button>
+                </div>
+              )}
               {tasks.length === 0 && <div style={{ padding: 12, fontSize: 12, opacity: 0.75 }}>当前队列暂无任务。</div>}
               {tasks.map((t) => {
                 const active = t.task_id === currentTaskId;
@@ -577,6 +615,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
                   <button
                     key={t.task_id}
                     type="button"
+                    disabled={saving || queueLoading}
                     onClick={() => setCurrentTaskId(t.task_id)}
                     style={{
                       width: '100%',
@@ -638,7 +677,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
                 {doneCount > 0 && stats && doneCount === stats.total && queueTab !== 'done' ? (
                   <div>
                     <CheckCircle2 size={28} style={{ color: '#10b981', marginBottom: 8 }} />
-                    <div>今日复盘已全部完成，可切到「统计报告」查看结果或回看「已处理」。</div>
+                    <div>今日复盘已全部完成。<button onClick={() => setQueueTab('report')}>查看每日选股质量报告</button></div>
                   </div>
                 ) : !stats || stats.total === 0 ? (
                   '暂无待复盘任务（开启 PSE_PUBLICATION_ENABLED 并完成一次日线同步扫描后会自动生成）。'

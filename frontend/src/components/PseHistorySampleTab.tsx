@@ -1,3 +1,4 @@
+import { fetchPsePages } from '../psePages';
 import { useCallback, useEffect, useState } from 'react';
 import { Plus, Upload, Play, Trash2, Tag, AlertTriangle, RefreshCw } from 'lucide-react';
 import KlineBollSubpaneChart, { type KlineSubpaneBar } from './KlineBollSubpaneChart';
@@ -61,6 +62,7 @@ type SampleDetail = HistorySample & {
 type ReplayDay = {
   date: string;
   status: 'covered' | 'missed' | 'insufficient_data';
+  earlier_hits: { pattern_name: string; end_date: string }[];
   hits: { pattern_name: string; matched_states: string; score: number | null; start_date: string; end_date: string }[];
 };
 
@@ -71,6 +73,10 @@ type ReplayResult = {
   start_date: string;
   end_date: string;
   overall_status: 'covered' | 'missed' | 'insufficient_data';
+  first_hit_date: string | null;
+  first_late_hit: ReplayDay | null;
+  data_complete: boolean;
+  rule_version: string;
   pattern_count: number;
   days: ReplayDay[];
 };
@@ -89,7 +95,7 @@ const STATE_LABEL: Record<SampleState, string> = {
 };
 
 const REPLAY_STATUS_LABEL: Record<string, string> = {
-  covered: '已覆盖(命中)',
+  covered: '命中（当日结束）',
   missed: '完整未命中',
   insufficient_data: '行情不足',
 };
@@ -140,18 +146,19 @@ export default function PseHistorySampleTab({ apiBase }: { apiBase: string }) {
   const [containsFuture, setContainsFuture] = useState(true);
 
   // 重放与图表
-  const [replay, setReplay] = useState<ReplayResult | null>(null);
+  const [lastReplay, setReplay] = useState<ReplayResult | null>(null);
+  const replay = lastReplay?.sample_id === selectedId ? lastReplay : null;
   const [replaying, setReplaying] = useState(false);
   const [chartView, setChartView] = useState<'as_of' | 'after'>('as_of');
   const [chartBars, setChartBars] = useState<KlineSubpaneBar[]>([]);
 
   const loadList = useCallback(async (pickId?: string) => {
-    const res = await fetch(`${apiBase}/api/pse/v1/samples?limit=100`);
-    const json = await res.json().catch(() => null);
-    if (res.ok && json?.success) {
-      const items: HistorySample[] = json.data?.items || [];
+    try {
+      const items = await fetchPsePages<HistorySample>(`${apiBase}/api/pse/v1/samples`, new URLSearchParams());
       setSamples(items);
       setSelectedId((prev) => pickId || (prev && items.some((x) => x.sample_id === prev) ? prev : items[0]?.sample_id || ''));
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : '读取样本失败');
     }
   }, [apiBase]);
 
@@ -780,7 +787,11 @@ export default function PseHistorySampleTab({ apiBase }: { apiBase: string }) {
                     <button type="button" onClick={handleReplay} disabled={replaying} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 6, border: 'none', background: '#4f46e5', color: '#fff', cursor: 'pointer' }}>
                       <Play size={13} /> {replaying ? '重放中…' : '按当前规则逐日重放'}
                     </button>
-                    {replay && <span>总体结果：<strong>{REPLAY_STATUS_LABEL[replay.overall_status]}</strong>（{replay.start_date} ~ {replay.end_date}）</span>}
+                    {replay && <span>总体结果：<strong>{REPLAY_STATUS_LABEL[replay.overall_status]}</strong>（{replay.start_date} ~ {replay.end_date}）
+                      {replay.first_hit_date && " · 首次命中 " + replay.first_hit_date}
+                      {replay.first_late_hit && " · 区间后才命中 " + replay.first_late_hit.date}
+                      {!replay.data_complete && " · 数据或规则不完整"}
+                      {" · 规则 " + replay.rule_version.slice(0, 8)}</span>}
                   </div>
                   <div style={{ display: 'flex', gap: 6 }}>
                     <button type="button" onClick={() => setChartView('as_of')} style={{ padding: '2px 8px', borderRadius: 4, border: '1px solid #334155', background: chartView === 'as_of' ? '#059669' : 'transparent', color: '#f8fafc', cursor: 'pointer' }}>当时视角</button>
@@ -802,6 +813,9 @@ export default function PseHistorySampleTab({ apiBase }: { apiBase: string }) {
                         <strong style={{ color: d.status === 'covered' ? '#34d399' : d.status === 'missed' ? '#fbbf24' : '#94a3b8' }}>
                           {REPLAY_STATUS_LABEL[d.status]}
                         </strong>
+                        {d.earlier_hits.length > 0 && <span style={{ color: '#94a3b8' }}>
+                          仅作参考，较早结束 {d.earlier_hits.map(h => h.pattern_name + ' ' + h.end_date).join('、')}
+                        </span>}
                         <span>{d.hits.map((h) => `${h.pattern_name}(${h.score?.toFixed(1) ?? '—'})`).join(', ')}</span>
                       </div>
                     ))}

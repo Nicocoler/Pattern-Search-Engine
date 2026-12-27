@@ -113,11 +113,13 @@ body {
 /* Tabs */
 .dashboard-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
   margin-bottom: 1.5rem;
 }
 
 .tab-btn {
+  white-space: nowrap;
   background: var(--bg-card);
   border: 1px solid var(--border-color);
   color: var(--color-text-muted);
@@ -143,6 +145,15 @@ body {
   color: var(--color-primary);
   border-color: var(--color-primary);
   box-shadow: 0 0 12px rgba(59, 130, 246, 0.15);
+}
+
+@media (max-width: 1500px) {
+  .dashboard-tabs .tab-btn { padding: 0.5rem 0.7rem; gap: 0.35rem; }
+}
+@media (max-width: 720px) {
+  .dashboard-container { padding: 12px; }
+  .dashboard-tabs { gap: 6px; margin-bottom: 12px; }
+  .dashboard-tabs .tab-btn { padding: 7px 9px; font-size: 13px; }
 }
 
 /* Layout */

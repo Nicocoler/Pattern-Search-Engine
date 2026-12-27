@@ -6,8 +6,10 @@ opt-in 硬过滤；Arrival 锚点；原始日 zone 严格相邻；v1 仅 limit_u
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Mapping, Sequence
 
 ALLOWED_ZONES = frozenset({"L", "M", "H", "U"})
@@ -31,7 +33,8 @@ def get_limit_pct(code: str) -> float:
 
 def limit_up_price(code: str, pre_close: float) -> float:
     """A 股涨停价：前收 × (1+限额) 后四舍五入到分。"""
-    return round(float(pre_close) * (1.0 + get_limit_pct(code)), 2)
+    price = Decimal(str(pre_close)) * (1 + Decimal(str(get_limit_pct(code))))
+    return float(price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def is_limit_up(code: str, close: float, pre_close: float) -> bool:
@@ -41,7 +44,7 @@ def is_limit_up(code: str, close: float, pre_close: float) -> bool:
         p = float(pre_close)
     except (TypeError, ValueError):
         return False
-    if p <= 0 or c != c or p != p:  # NaN check
+    if p <= 0 or not math.isfinite(p) or not math.isfinite(c):
         return False
     return c >= limit_up_price(code, p)
 

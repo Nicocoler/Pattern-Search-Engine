@@ -939,7 +939,7 @@ class PseMiniWindow:
     def refresh_and_flush(self) -> None:
         self.flush_pending()
         try:
-            params: dict[str, Any] = {"group": "today", "limit": 200}
+            params: dict[str, Any] = {"group": "today", "limit": 1, "pending_first": "true"}
             if self.source_filter:
                 params["source"] = self.source_filter
             if self.pattern_key_filter:
@@ -952,22 +952,13 @@ class PseMiniWindow:
             data = resp["data"]
             items = data.get("items") or []
             counts = data.get("counts") or {}
-            is_filtered = bool(self.pattern_key_filter or self.source_filter)
 
             raw_groups = list(data.get("pattern_groups") or [])
             if not self.source_filter:
                 self._cached_pattern_groups = raw_groups
-            if not is_filtered:
-                self._cached_all_total = int(counts.get("total") or len(items))
-                self._cached_followup_count = sum(
-                    1 for t in items if "followup" in (t.get("sources") or [])
-                )
-            elif self.source_filter == "followup":
-                self._cached_followup_count = int(data.get("total") or len(items))
-                if int(counts.get("total") or 0) > 0:
-                    self._cached_all_total = int(counts.get("total") or 0)
-            elif int(counts.get("total") or 0) > 0:
-                self._cached_all_total = int(counts.get("total") or 0)
+            self._cached_all_total = int(counts.get("total") or 0)
+            if not self.pattern_key_filter:
+                self._cached_followup_count = int(data.get("followup_total") or 0)
 
             self._update_pattern_combo(
                 self._cached_pattern_groups if self.source_filter else raw_groups,
@@ -975,21 +966,10 @@ class PseMiniWindow:
                 followup_count=self._cached_followup_count,
             )
 
-            pending_items = [t for t in items if t.get("state") == "pending"]
-            resume_id = data.get("resume_task_id")
-            if is_filtered:
-                self.current_task = pending_items[0] if pending_items else (items[0] if items else None)
-            else:
-                self.current_task = next(
-                    (t for t in items if t["task_id"] == resume_id),
-                    pending_items[0] if pending_items else (items[0] if items else None),
-                )
-            if is_filtered:
-                done = sum(1 for t in items if t.get("state") in ("rated", "skipped"))
-                total = int(data.get("total") or len(items))
-            else:
-                done = int(counts.get("rated") or 0) + int(counts.get("skipped") or 0)
-                total = int(counts.get("total") or 0)
+            # 服务端先筛选、再按待处理优先排序。队列完成时禁止回落到已评价任务。
+            self.current_task = next((t for t in items if t["state"] == "pending"), None)
+            done = int(data.get("processed_total") or 0)
+            total = int(data.get("total") or 0)
             pending_offline = self.queue.count()
             self.status_label.config(
                 text=f"未同步:{pending_offline}" if pending_offline else "已连接",

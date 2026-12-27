@@ -204,7 +204,7 @@ def compute_request_hash(
     return canonical_sha256(payload)
 
 
-def make_auto_request_id(sync_event_id: str, scope: str = SCOPE_DAILY_MARKET_V1) -> str:
+def make_auto_request_id(sync_event_id: str, scope: str = DEFAULT_FORMAL_SCOPE) -> str:
     """自动同步请求键：由上游同步事件 ID 与范围构成，不使用进程号或当前秒。"""
     event_id = str(sync_event_id).strip()
     if not event_id:

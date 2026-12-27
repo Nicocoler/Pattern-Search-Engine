@@ -6,6 +6,8 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Mapping, Sequence
 
+from backend.app.pse.common import DEFAULT_END_WITHIN
+
 
 def _to_date(val: Any) -> date:
     if isinstance(val, date):
@@ -20,7 +22,7 @@ def _score_sort_key(score: float | None) -> tuple[bool, float]:
 def recent_end_dates_as_of(
     trading_dates: Sequence[date | str],
     trade_date: date | str,
-    end_within: int = 3,
+    end_within: int = DEFAULT_END_WITHIN,
 ) -> list[date]:
     """以批次截止日为上界，取最近 end_within 个交易日（新 -> 旧）。"""
     cutoff = _to_date(trade_date)

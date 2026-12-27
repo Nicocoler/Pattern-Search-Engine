@@ -240,6 +240,7 @@ def list_reviews(
     source: str | None = None,
     pattern_key: str | None = None,
     group: str = "today",
+    pending_first: bool = False,
     limit: int = 50,
     offset: int = 0,
     owner: str = DEFAULT_OWNER,
@@ -278,6 +279,9 @@ def list_reviews(
                         "counts": _compute_counts(cur, owner, None),
                         "items": [],
                         "total": 0,
+                        "processed_total": 0,
+                        "followup_total": 0,
+                        "pattern_groups": [],
                         "limit": int(limit),
                         "offset": int(offset),
                     }
@@ -289,10 +293,14 @@ def list_reviews(
                     params.append(td)
                 conds.append("t.state = 'pending'")
 
-            if state is not None:
+            if state == "done":
+                conds.append("t.state IN ('rated','skipped')")
+            elif state is not None:
                 conds.append("t.state = %s")
                 params.append(str(state).strip().lower())
-            if source is not None:
+            if source == "new":
+                conds.append("t.sources && ARRAY['initial','first','returning','gap']")
+            elif source is not None:
                 conds.append("%s = ANY(t.sources)")
                 params.append(str(source).strip().lower())
 
@@ -326,9 +334,14 @@ def list_reviews(
                 params.append(pk)
 
             where_sql = " AND ".join(conds)
+            priority = "CASE WHEN 'followup' = ANY(t.sources) THEN 0 ELSE 1 END, t.target_date DESC, t.position, t.id"
+            order = ("(t.state = 'pending') DESC, " if pending_first else "") + priority
             cur.execute(
                 f"""
-                SELECT COUNT(*) AS total
+                SELECT COUNT(*) AS total,
+                       COUNT(*) FILTER (WHERE t.state IN ('rated','skipped')) AS processed_total,
+                       COUNT(*) FILTER (WHERE 'followup' = ANY(t.sources)) AS followup_total,
+                       (array_agg(t.id ORDER BY {priority}) FILTER (WHERE t.state = 'pending'))[1] AS resume_id
                 FROM pse_review_tasks t
                 LEFT JOIN pse_scan_candidates c ON c.id = t.candidate_id
                 LEFT JOIN pse_scan_matches bm ON bm.id = c.best_match_id
@@ -337,7 +350,8 @@ def list_reviews(
                 """,
                 tuple(params),
             )
-            total = int(cur.fetchone()["total"])
+            summary = cur.fetchone()
+            total = int(summary["total"])
 
             cur.execute(
                 f"""
@@ -361,40 +375,21 @@ def list_reviews(
                 LEFT JOIN pse_scan_pattern_snapshots bs ON bs.id = bm.pattern_snapshot_id
                 LEFT JOIN stocks st ON st.code = t.code
                 WHERE {where_sql}
-                ORDER BY
-                    CASE WHEN 'followup' = ANY(t.sources) THEN 0 ELSE 1 END ASC,
-                    t.target_date DESC,
-                    t.position ASC,
-                    t.id ASC
+                ORDER BY {order}
                 LIMIT %s OFFSET %s;
                 """,
                 tuple(params) + (int(limit), int(offset)),
             )
             rows = cur.fetchall()
 
-            # 首个待处理任务作为 resume_task_id
-            resume_id: str | None = None
-            if td is not None and group_n == "today":
-                cur.execute(
-                    """
-                    SELECT id FROM pse_review_tasks
-                    WHERE owner = %s AND target_date = %s AND state = 'pending'
-                    ORDER BY CASE WHEN 'followup' = ANY(sources) THEN 0 ELSE 1 END ASC,
-                             position ASC, id ASC
-                    LIMIT 1;
-                    """,
-                    (owner, td),
-                )
-                r_res = cur.fetchone()
-                if r_res:
-                    resume_id = make_id_str(r_res["id"])
-
             counts = _compute_counts(cur, owner, td if group_n == "today" else None)
             stale = bool(latest_pub is not None and td is not None and td < latest_pub)
 
         return {
             "trade_date": td.isoformat() if td else None,
-            "resume_task_id": resume_id,
+            "resume_task_id": make_id_str(summary["resume_id"]),
+            "processed_total": int(summary["processed_total"]),
+            "followup_total": int(summary["followup_total"]),
             "stale": stale,
             "counts": counts,
             "pattern_groups": pattern_groups,
