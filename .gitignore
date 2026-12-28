@@ -87,3 +87,6 @@ Desktop.ini
 scripts/tdx_bridge/build/
 scripts/tdx_bridge/dist/
 scripts/tdx_bridge.zip
+
+# Server-side incremental deploy marker
+.deploy_last_rev

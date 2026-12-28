@@ -1,0 +1,12 @@
+node_modules
+dist
+.git
+.gitignore
+*.log
+README.md
+eslint.config.js
+.oxlintrc.json
+Dockerfile
+.dockerignore
+.DS_Store
+Thumbs.db
