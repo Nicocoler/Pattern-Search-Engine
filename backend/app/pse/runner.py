@@ -39,6 +39,9 @@ from backend.app.pse.snapshots import save_pattern_snapshots
 
 logger = logging.getLogger("PseRunner")
 
+# 正式扫描允许少数停牌/未同步个股缺少截止日行情而跳过；超过该比例视为行情同步不完整，阻断发布。
+FORMAL_MAX_STALE_RATIO = 0.05
+
 
 def load_trading_calendar_as_of(trade_date: date, *, limit: int = 120) -> list[date]:
     """未覆盖时仅用当日校验近端命中，缺少前一交易日会被标为 gap。"""
@@ -195,6 +198,8 @@ def execute_scan_run(
         skip_count = 0
         err_count = 0
         match_count = 0
+        stale_count = 0
+        history_pool_count = 0
         n_pool = len(pool)
 
         _update_run_progress_counts(
@@ -217,13 +222,20 @@ def execute_scan_run(
                     period=period,  # type: ignore[arg-type]
                     lookback_bars=need_lookback,
                 )
-                if purpose == "formal" and (
-                    df_full is None or df_full.empty or str(df_full["date"].iloc[-1])[:10] != trade_date.isoformat()
-                ):
-                    raise InvalidInputError("非停牌池成员缺少截止日行情")
                 if df_full is None or df_full.empty:
                     member_rows.append({"code": code, "name": name, "outcome": "skipped", "reason": "无历史行情数据"})
                     skip_count += 1
+                    continue
+                history_pool_count += 1
+                if purpose == "formal" and str(df_full["date"].iloc[-1])[:10] != trade_date.isoformat():
+                    member_rows.append({
+                        "code": code,
+                        "name": name,
+                        "outcome": "skipped",
+                        "reason": "缺少截止日行情（可能停牌或未同步）",
+                    })
+                    skip_count += 1
+                    stale_count += 1
                     continue
                 if len(df_full) < min_bars:
                     member_rows.append({
@@ -298,6 +310,15 @@ def execute_scan_run(
                 finished=True,
             )
             return get_scan_run(run_id)
+
+        if history_pool_count > 0 and (stale_count / history_pool_count) > FORMAL_MAX_STALE_RATIO:
+            ratio_pct = (stale_count / history_pool_count) * 100.0
+            msg = (
+                f"截止日行情覆盖不足：有历史行情股票 {history_pool_count} 只中 "
+                f"{stale_count} 只（{ratio_pct:.1f}%）缺少 {trade_date.isoformat()} 行情"
+            )
+            transition_run_status(run_id, "failed", counts=counts, error=msg, finished=True)
+            raise InvalidInputError(msg)
 
         # 正式批次：进入 ready 后交给发布事务做完整性核查、聚合与指针切换
         transition_run_status(run_id, "ready", counts=counts)

@@ -227,16 +227,122 @@ class TestMiniQueue(unittest.TestCase):
             window.pattern_key_filter = "pattern"
             window.source_filter = ""
             window.last_action = None
-            task = {"state": "pending", "task_id": "201", "code": "sz000001", "target_date": "2026-12-18"}
-            data = {"total": 201, "processed_total": 200, "counts": {"total": 300}, "items": [task]}
+            task = {
+                "state": "pending",
+                "task_id": "201",
+                "code": "sz000001",
+                "target_date": "2026-12-18",
+                "sources": ["continuing"],
+            }
+            data = {
+                "trade_date": "2026-12-18",
+                "total": 201,
+                "processed_total": 200,
+                "counts": {"total": 300},
+                "items": [task],
+            }
             window._api.return_value = 200, {"success": True, "data": data}
             PseMiniWindow.refresh_and_flush(window)
             self.assertIn("pending_first=true", window._api.call_args.args[1])
             self.assertEqual(window.current_task, task)
             self.assertIn("200/201", window.info_label.config.call_args.kwargs["text"])
+            self.assertIn("持续", window.info_label.config.call_args.kwargs["text"])
             task["state"] = "rated"
             data["processed_total"] = 201
             PseMiniWindow.refresh_and_flush(window)
             self.assertIsNone(window.current_task)
             self.assertIn("201/201", window.info_label.config.call_args.kwargs["text"])
+            self.assertIn("2026-12-18", window.info_label.config.call_args.kwargs["text"])
             window._set_notice.assert_not_called()
+
+
+class TestFormalStaleGuard(unittest.TestCase):
+    def _run_with_bars(self, pool, bars_by_code, trade_date=date(2026, 12, 30)):
+        import pandas as pd
+        from backend.app.pse import runner
+
+        run_state = {
+            "run_id": "99",
+            "status": "queued",
+            "period": "daily",
+            "purpose": "formal",
+            "window_bars": 60,
+            "end_within": 1,
+            "trade_date": trade_date.isoformat(),
+            "config": {},
+        }
+        scanner = MagicMock()
+        scanner.enabled_patterns = [{"id": "p1", "name": "t", "regex": "U+", "period": "daily"}]
+
+        def fake_prepare(code, td, period="daily", lookback_bars=0):
+            return bars_by_code.get(code, pd.DataFrame())
+
+        transitions = []
+        members_saved = []
+
+        def fake_transition(run_id, status, **kw):
+            transitions.append((status, kw))
+            run_state["status"] = status
+
+        with (
+            patch.object(runner, "get_scan_run", side_effect=lambda _rid: dict(run_state)),
+            patch.object(runner, "transition_run_status", side_effect=fake_transition),
+            patch.object(runner, "save_pattern_snapshots", return_value={"p1": 1}),
+            patch.object(runner, "_list_pool_with_names", return_value=pool),
+            patch.object(runner, "_update_run_progress_counts"),
+            patch.object(runner, "prepare_scan_bars", side_effect=fake_prepare),
+            patch.object(runner, "match_window", return_value=[]),
+            patch.object(runner, "upsert_scan_members", side_effect=lambda _rid, rows: members_saved.extend(rows)),
+            patch.object(runner, "upsert_raw_matches"),
+            patch.object(runner, "publish_scan_run") as mock_pub,
+        ):
+            try:
+                runner.execute_scan_run(
+                    99,
+                    trading_calendar=[trade_date],
+                    scanner=scanner,
+                )
+            except InvalidInputError:
+                return transitions, members_saved, mock_pub, True
+        return transitions, members_saved, mock_pub, False
+
+    def test_empty_history_and_small_stale_ratio_skip_and_publish(self):
+        import pandas as pd
+
+        td = date(2026, 12, 30)
+        ok_df = pd.DataFrame({"date": [date(2026, 11, 1) + timedelta(days=i) for i in range(29)] + [td]})
+        stale_df = pd.DataFrame({"date": [date(2026, 11, 1) + timedelta(days=i) for i in range(29)] + [date(2026, 12, 29)]})
+        # 20 只有历史股票中 1 只停牌缺当日 (5.0% <= 5%) + 2 只无历史行情
+        pool = [(f"sz0000{i:02d}", f"股{i}") for i in range(20)] + [("sz999901", "空1"), ("sz999902", "空2")]
+        bars = {f"sz0000{i:02d}": ok_df for i in range(19)}
+        bars["sz000019"] = stale_df
+
+        transitions, members_saved, mock_pub, raised = self._run_with_bars(pool, bars, td)
+        self.assertFalse(raised)
+        mock_pub.assert_called_once()
+        by_code = {m["code"]: m for m in members_saved}
+        self.assertEqual(by_code["sz000019"]["outcome"], "skipped")
+        self.assertEqual(by_code["sz999901"]["outcome"], "skipped")
+        self.assertEqual(sum(1 for m in members_saved if m["outcome"] == "error"), 0)
+        ready_kw = next(kw for st, kw in transitions if st == "ready")
+        self.assertEqual(ready_kw["counts"]["ok"], 19)
+        self.assertEqual(ready_kw["counts"]["skipped"], 3)
+        self.assertEqual(ready_kw["counts"]["errors"], 0)
+
+    def test_high_stale_ratio_fails_before_publish(self):
+        import pandas as pd
+
+        td = date(2026, 12, 30)
+        ok_df = pd.DataFrame({"date": [date(2026, 11, 1) + timedelta(days=i) for i in range(29)] + [td]})
+        stale_df = pd.DataFrame({"date": [date(2026, 11, 1) + timedelta(days=i) for i in range(29)] + [date(2026, 12, 29)]})
+        # 10 只有历史股票中 2 只缺当日 (20% > 5%) -> 阻断发布
+        pool = [(f"sz0000{i:02d}", f"股{i}") for i in range(10)]
+        bars = {f"sz0000{i:02d}": ok_df for i in range(8)}
+        bars["sz000008"] = stale_df
+        bars["sz000009"] = stale_df
+
+        transitions, members_saved, mock_pub, raised = self._run_with_bars(pool, bars, td)
+        self.assertTrue(raised)
+        mock_pub.assert_not_called()
+        self.assertEqual(len(members_saved), 10)
+        self.assertTrue(any(st == "failed" for st, _ in transitions))

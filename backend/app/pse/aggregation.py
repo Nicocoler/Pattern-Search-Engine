@@ -244,7 +244,7 @@ def plan_same_day_reconciliation(
 
     输入新批次已分类候选（含 candidate_id, evidence_id, code, status, rank_new, rank_all）
     与当日既有 review_tasks。输出 add / rebind / withdraw / restore / keep。
-    continuing 不新增每日待办任务。
+    continuing 同样生成当日每日复盘任务，排在新增候选之后（保留 status='continuing' 与 rank_new=None）。
     """
     tasks_by_code = {str(t["code"]).strip().lower(): t for t in existing_tasks}
     new_by_code = {str(c["code"]).strip().lower(): c for c in new_candidates}
@@ -267,6 +267,10 @@ def plan_same_day_reconciliation(
             str(c["code"]).strip().lower(),
         ),
     )
+    max_rank_new = max(
+        (int(c["rank_new"]) for c in ordered_new if c.get("rank_new") is not None),
+        default=0,
+    )
 
     for cand in ordered_new:
         code = str(cand["code"]).strip().lower()
@@ -275,13 +279,15 @@ def plan_same_day_reconciliation(
             int(cand["candidate_id"]) if cand.get("candidate_id") is not None else None
         )
         ev_id = int(cand["evidence_id"])
-        position = int(cand["rank_new"]) if cand.get("rank_new") is not None else int(cand.get("rank_all") or 0)
-        new_source = status if status != "continuing" else None
+        position = (
+            int(cand["rank_new"])
+            if cand.get("rank_new") is not None
+            else (max_rank_new + int(cand.get("rank_all") or 0))
+        )
+        new_source = status
 
         existing = tasks_by_code.get(code)
         if existing is None:
-            if status == "continuing":
-                continue
             plan["add"].append({
                 "code": code,
                 "candidate_id": cand_id,
@@ -306,22 +312,15 @@ def plan_same_day_reconciliation(
                 "reason": "already_processed",
             })
         elif state == "withdrawn":
-            if status == "continuing" and not has_followup:
-                plan["keep"].append({
-                    "task_id": existing.get("id") or existing.get("task_id"),
-                    "code": code,
-                    "reason": "withdrawn_continuing",
-                })
-            else:
-                plan["restore"].append({
-                    "task_id": existing.get("id") or existing.get("task_id"),
-                    "code": code,
-                    "candidate_id": cand_id,
-                    "evidence_id": ev_id,
-                    "sources": merged_sources,
-                    "state": "pending",
-                    "position": position,
-                })
+            plan["restore"].append({
+                "task_id": existing.get("id") or existing.get("task_id"),
+                "code": code,
+                "candidate_id": cand_id,
+                "evidence_id": ev_id,
+                "sources": merged_sources,
+                "state": "pending",
+                "position": position,
+            })
         elif state == "pending":
             old_cand_id = int(existing["candidate_id"]) if existing.get("candidate_id") is not None else None
             old_ev_id = int(existing["evidence_id"]) if existing.get("evidence_id") is not None else None

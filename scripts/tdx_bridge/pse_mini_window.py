@@ -970,6 +970,7 @@ class PseMiniWindow:
             self.current_task = next((t for t in items if t["state"] == "pending"), None)
             done = int(data.get("processed_total") or 0)
             total = int(data.get("total") or 0)
+            trade_date = str(data.get("trade_date") or "").strip()
             pending_offline = self.queue.count()
             self.status_label.config(
                 text=f"未同步:{pending_offline}" if pending_offline else "已连接",
@@ -979,11 +980,19 @@ class PseMiniWindow:
                 pure = digits_only_code(self.current_task["code"])
                 name = str(self.current_task.get("name") or "").strip()
                 self.code_label.config(text=f"{pure} {name}".strip())
-                self.info_label.config(text=f"进度 {done}/{total} · {self.current_task['target_date']}")
+                sources = list(self.current_task.get("sources") or [])
+                source_tags = []
+                if "followup" in sources:
+                    source_tags.append("复看")
+                if "continuing" in sources:
+                    source_tags.append("持续")
+                suffix = f" · {'/'.join(source_tags)}" if source_tags else ""
+                self.info_label.config(text=f"进度 {done}/{total} · {self.current_task['target_date']}{suffix}")
                 self._fetch_current_followups(self.current_task["task_id"])
             else:
                 self.code_label.config(text="暂无待看")
-                self.info_label.config(text=f"进度 {done}/{total}")
+                info_text = f"进度 {done}/{total} · {trade_date}" if trade_date else f"进度 {done}/{total}"
+                self.info_label.config(text=info_text)
                 self.current_followups = []
             if self.last_action:
                 prev_pure = digits_only_code(self.last_action["code"])

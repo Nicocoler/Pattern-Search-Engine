@@ -16,7 +16,7 @@ import KlineBollSubpaneChart, { type KlineSubpaneBar } from './KlineBollSubpaneC
 
 type ReviewGrade = 'perfect' | 'good' | 'near' | 'reject';
 type ReviewState = 'pending' | 'rated' | 'skipped' | 'withdrawn';
-type QueueTab = 'new' | 'followup' | 'backlog' | 'all' | 'done' | 'report';
+type QueueTab = 'new' | 'continuing' | 'followup' | 'backlog' | 'all' | 'done' | 'report';
 
 type ReviewTask = {
   task_id: string;
@@ -213,6 +213,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
         group: groupParam, pending_first: 'true', limit: String(pageSize), offset: String(offset),
       });
       if (queueTab === 'new') qs.set('source', 'new');
+      if (queueTab === 'continuing') qs.set('source', 'continuing');
       if (queueTab === 'done') qs.set('state', 'done');
       if (queueTab === 'followup') qs.set('source', 'followup');
       if (patternFilter) qs.set('pattern_key', patternFilter);
@@ -512,6 +513,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
         {([
           ['all', '全部'],
           ['new', '新增'],
+          ['continuing', '持续命中'],
           ['followup', '到期复看'],
           ['backlog', '历史未完成'],
           ['done', '已处理'],
@@ -663,6 +665,7 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
                       {t.state === 'skipped' && <span style={{ opacity: 0.7 }}>跳过</span>}
                       {t.state === 'pending' && <span style={{ color: '#fbbf24' }}>待看</span>}
                       {t.sources.includes('followup') && <div style={{ fontSize: 10, color: '#a78bfa' }}>复看</div>}
+                      {t.sources.includes('continuing') && <div style={{ fontSize: 10, color: '#38bdf8' }}>持续</div>}
                     </span>
                   </button>
                 );
@@ -685,13 +688,15 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
                   `当前「${
                     queueTab === 'new'
                       ? '新增'
-                      : queueTab === 'followup'
-                        ? '到期复看'
-                        : queueTab === 'backlog'
-                          ? '历史未完成'
-                          : queueTab === 'done'
-                            ? '已处理'
-                            : '全部'
+                      : queueTab === 'continuing'
+                        ? '持续命中'
+                        : queueTab === 'followup'
+                          ? '到期复看'
+                          : queueTab === 'backlog'
+                            ? '历史未完成'
+                            : queueTab === 'done'
+                              ? '已处理'
+                              : '全部'
                   }」队列暂无任务。`
                 )}
               </div>
@@ -701,6 +706,20 @@ export default function PseReviewTab({ apiBase }: { apiBase: string }) {
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                     <strong style={{ fontSize: 16, fontFamily: 'monospace', color: '#f8fafc' }}>{currentTask.code}</strong>
                     <span>{currentTask.name}</span>
+                    {!prefs.blind && currentTask.sources.includes('continuing') && (
+                      <span
+                        style={{
+                          padding: '2px 8px',
+                          borderRadius: 999,
+                          background: 'rgba(56,189,248,0.12)',
+                          border: '1px solid rgba(56,189,248,0.35)',
+                          color: '#38bdf8',
+                          fontSize: 12,
+                        }}
+                      >
+                        持续命中
+                      </span>
+                    )}
                     {!prefs.blind && currentTask.best_pattern_name && (
                       <span
                         style={{

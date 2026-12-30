@@ -169,11 +169,22 @@ class TestPseAggregationAndReconciliation(unittest.TestCase):
             {"id": 5, "code": "d", "candidate_id": 14, "evidence_id": 4, "sources": ["returning"], "state": "withdrawn", "position": 4},
         ]
         plan = plan_same_day_reconciliation(new_cands, existing_tasks)
-        self.assertEqual([x["code"] for x in plan["add"]], [])  # b is continuing, not added
+        self.assertEqual([x["code"] for x in plan["add"]], ["b"])  # continuing also enters daily review
+        self.assertEqual(plan["add"][0]["sources"], ["continuing"])
+        self.assertEqual(plan["add"][0]["position"], 5)  # max_rank_new(3) + rank_all(2)
         self.assertEqual([x["code"] for x in plan["rebind"]], ["a"])
         self.assertEqual([x["code"] for x in plan["restore"]], ["d"])
         self.assertEqual([x["code"] for x in plan["withdraw"]], ["e"])
         self.assertEqual({x["code"] for x in plan["keep"]}, {"c", "f"})
+
+        # withdrawn 的 continuing 重扫后仍可恢复为 pending，且排在新增之后
+        plan_restore = plan_same_day_reconciliation(
+            [{"id": 201, "code": "b", "evidence_id": 2, "status": "continuing", "rank_new": None, "rank_all": 2}],
+            [{"id": 9, "code": "b", "candidate_id": 199, "evidence_id": 2, "sources": ["continuing"], "state": "withdrawn", "position": 2}],
+        )
+        self.assertEqual([x["code"] for x in plan_restore["restore"]], ["b"])
+        self.assertEqual(plan_restore["restore"][0]["state"], "pending")
+        self.assertEqual(plan_restore["restore"][0]["sources"], ["continuing"])
 
 
 class TestPsePublishTransaction(unittest.TestCase):
