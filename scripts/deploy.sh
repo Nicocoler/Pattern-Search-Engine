@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 服务器端一键部署：git pull + 按变更增量 compose build/up
-# GitHub Actions 与 SSH 手动部署均直接调用本脚本。
+# 服务器 SSH 手动部署入口。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
